@@ -5,8 +5,8 @@
  *   游动（随机巡游/冲刺/滑行/悬停、限速转向、软边界、绕重力姿态、摆尾联动）
  *   入场/退场、丢卡隐藏、点鱼身播五声音阶、点空白惊吓、20:00 自动换鱼
  *
- * 采用和空间调试器一致的 tank-local 坐标：X=宽，Y=高，Z=纵深；
- * 鱼缸和鱼都直接挂在 marker 下，不再叠加自定义旋转。
+ * 坐标系沿用小程序那一套：卡片局部空间里 X = 卡宽方向，Y = 卡面法线，Z = 卡高方向。
+ * AR.js 的 marker 局部空间正好也是这个朝向（+Y 垂直于卡面），所以数学部分不用改。
  */
 (function () {
   'use strict';
@@ -51,50 +51,44 @@
   // 算轮廓/包围盒时每个网格抽多少个顶点
   var HIT_SAMPLES = 96;
 
+  // 自适应缩放允许游动范围碰到画面的这个边界（0.8 = 四周各留 10% 余量），以及最小倍率
+  var SCREEN_FIT_LIMIT = 0.8;
+  var SCREEN_FIT_MIN = 0.1;
+  // 屏幕填充：范围按"占屏幕多大"来定。这里是最外圈的 NDC 边界（0.92 ≈ 四周各留 4%）
+  var SCREEN_FILL_MAX_X = 0.92;
+  var SCREEN_FILL_MAX_Y = 0.88;
+  var SCREEN_FILL_SAMPLES = 24;
+  // 卡片在画面里至少要有这么多 NDC（≈ 屏幕短的 2%）才认这次位姿：
+  // 斜看/离得远时卡片投影像素极少，按"铺满屏幕"外推出来的范围会大到离谱（实测 1000+ 卡宽），
+  // 鱼会拿到一个屏幕外的目标一路飞出去。低于这个值就不更新范围，沿用上一次的好值。
+  var MIN_NDC_PER_CARD = 0.02;
   // 两条鱼"不许交叉叠在一起"的间距：中心距离 ≥ PAIR_GAP_K × 平均身长。
   // 1.0 正好是两个"包围圆"相切（每条鱼的包围圆半径 = 身长的一半），留 15% 余量。
   var PAIR_GAP_K = 1.15;
   // 两条鱼最多各自占到长半轴的 80%（于是间距上限 = 1.6 × 长半轴）
   var PAIR_ROOM_K = 0.8;
 
-  // 三维调试器保存的鱼缸尺寸（单位：识别码卡宽）。
-  // 鱼的活动范围直接使用这组鱼缸尺寸，不再从屏幕投影反算范围。
-  var TANK_DEFAULTS = (window.AOYU_TANK && window.AOYU_TANK.DEFAULTS) || {
-    width: 9, height: 9, depth: 9
-  };
-  var tankConfig = {
-    width: TANK_DEFAULTS.width,
-    height: TANK_DEFAULTS.height,
-    depth: TANK_DEFAULTS.depth,
-    custom: false
-  };
-
-  function refreshTankConfig() {
-    if (window.AOYU_TANK && window.AOYU_TANK.load) {
-      tankConfig = window.AOYU_TANK.load();
-    } else {
-      tankConfig = {
-        width: TANK_DEFAULTS.width,
-        height: TANK_DEFAULTS.height,
-        depth: TANK_DEFAULTS.depth,
-        custom: false
-      };
-    }
-    return tankConfig;
-  }
-  refreshTankConfig();
-
-  // 鱼大小的固定基准（面板「鱼大一点/小一点」只改手调倍率，不再做屏幕自适应）
-  var DEFAULT_MODEL_SCALE = 9.0;
+  // 鱼大小的默认基准（面板「鱼大一点/小一点」的起点，三条鱼共用同一套 modelScale）
+  var DEFAULT_MODEL_SCALE = 2.0;
+  // 鳌鱼在共用大小的基础上再加这么多（用户要求"鳌鱼缩放 -0.5"：1.0 → 0.5）
+  var AOYU_SCALE_BONUS = 0.5;
   // 活动范围：5 ≈ 铺满屏幕 85%，6 起就到 100%（0.92/0.88 安全边距）封顶（7 和 6 视觉上一样）
   var DEFAULT_RANGE_SCALE = 7.0;
 
+  // 调试面板旋钮的"无上限"哨兵值：只用来挡住 NaN/Infinity，实用上等于没有上限
+  var UNLOCKED_MAX = 999;
+
   var CONFIG = {
+    switchHour: 20,            // 切换时刻：20:45 之后显示鳌鱼，之前显示鲤鱼
+    switchMinute: 45,          // 分钟也要能配，所以不直接用 getHours() 比较（见 isAoyuTime）
+    // 每个模式下"在场"的鱼：鲤鱼模式两条（互相规避），鳌鱼模式一条
+    modeFish: { koi: ['koi', 'koi2'], aoyu: ['aoyu'] },
     noteVolume: 0.75,          // 和小程序一致
+    clips: { aoyu: 'Ao_Swim_Loop_3.2s', koi: 'Swim_Loop_2.4s' },
     notes: ['note-c6', 'note-d6', 'note-e6', 'note-g6', 'note-a6'].map(function (name) {
       return 'assets/audio/' + name + '.mp3';
     }),
-    storageKey: 'aoyu-tuning-v6',   // v6：现场最终参数，避免旧调参缓存覆盖
+    storageKey: 'aoyu-tuning-v4',   // v1/v2 的『摆尾上限』语义已变成『摆尾倍率』，换键避免旧值生效
     // 惊吓（点空白让鱼窜出去）：速度倍率可调（默认 4×），冲刺 1.1 秒。
     // 关键点是冲刺期间**转弯半径跟着速度一起放大**，角速度不跟着飙，所以是"直线窜走"，
     // 不会像旧版那样在原地快速打转。
@@ -104,7 +98,19 @@
     // 然后在 startleBurstMs 内按曲线落回持续冲刺速度——开头极快、后面保持快游。
     startleBurstMul: 2.0,
     startleBurstMs: 180,
-    // 调参不设人为上下限；只拒绝非有限值和负的物理倍率。
+    // 调试面板各旋钮的量程 [下限, 上限]。上限一律解锁到 UNLOCKED_MAX：
+    // 之前每项都有上限（速度 4、转向 1.7、范围 8、摆尾 2.5、大小 2.0…），
+    // 现场想再大一点就顶死了。下限仍然保留 —— 0 或负数会让速度/缩放变成 NaN 或反向，
+    // 那不是"调大"，是坏掉。
+    tuningLimits: {
+      speedScale: [0.5, UNLOCKED_MAX],
+      turnScale: [0.5, UNLOCKED_MAX],
+      rangeScale: [0.5, UNLOCKED_MAX],   // 活动范围：5 ≈ 铺满屏幕 85%，再往上也只是贴到安全边距（屏幕封顶）
+      animSpeedMax: [0.5, UNLOCKED_MAX], // 摆尾倍率（游动时它就是骨骼动画的速度倍率）
+      startleSpeed: [1.5, UNLOCKED_MAX], // 惊吓冲刺速度倍率（相对巡航速度）
+      modelScale: [0.05, UNLOCKED_MAX],  // 鱼的大小（默认基准已是 6 倍，所以下限放到 0.05 方便往回收）
+      pcModelScale: [0.05, UNLOCKED_MAX] // PC 模式专用大小：桌面端/OBS 用它，和现场那套互不影响
+    }
   };
 
   var instances = {};                       // key -> fish-swim 组件实例
@@ -115,13 +121,6 @@
   var tmpVec = new THREE.Vector3();
   var tmpVec2 = new THREE.Vector3();
   var tmpQuat = new THREE.Quaternion();
-  // 鱼缸姿态用：forward / up / right 三根轴
-  var tmpForward = new THREE.Vector3();
-  var tmpUp = new THREE.Vector3();
-  var tmpRight = new THREE.Vector3();
-  var tmpBasis = new THREE.Matrix4();
-  var tmpQuatBank = new THREE.Quaternion();
-  var AXIS_Z = new THREE.Vector3(0, 0, 1);
 
   function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
 
@@ -198,7 +197,7 @@
    * BufferAttribute.getX() 不处理 normalized —— 权重在 GPU 上会被归一化（所以渲染正常），
    * JS 侧却拿到 65535 这种原始整数。双鱼.glb 的 WEIGHTS_0 正是 normalized 的 ushort，
    * 用它算出来的位置被放大几万倍（盒子 7 万卡宽、体长量成 1 万），
-   * 点击判定和鱼模型尺寸全跟着错。这里按权重和归一化，两种格式都算得对。
+   * 点击判定和"鱼大小自适应"全跟着错。这里按权重和归一化，两种格式都算得对。
    */
   function skinnedVertex(node, index, target) {
     var geo = node.geometry;
@@ -397,51 +396,56 @@
    * 一条鱼：游动 + 入场退场 + 惊吓
    * ========================================================================= */
   /**
+   * 鱼的游动：沿用老版本 index.html 的那套椭圆轨道。
+   *
+   * 老版本的做法是"绕卡片中心的固定椭圆 + 贴卡平面 + 固定高度 + 轻微起伏"，
+   * 朝向永远跟着轨道的切线走。它比之前那套状态机（随机巡游/冲刺/滑行/悬停 + 重力对齐）
+   * 可控得多：鱼始终在卡片附近，不会突然跑远、也不会自己立起来。
+   * 摆尾交给 GLB 自带的骨骼动画，这里只按受惊状态给它提速。
+   */
+  /**
    * 鱼的游动：自己写的「有界漫游」。
    *
    * 目标：像鱼，但**永远不越界**。不照搬小程序那套状态机，也不用固定轨道。
    *
-   *   1) 活动范围 = 鱼缸水平面 X/Z + 高度 Y，三个方向都是硬约束
-   *   2) 航点只在鱼缸内部取，偶尔换高度和纵深，不让鱼永远贴着同一层游
-   *   3) 朝航点游 + 限速转向（鱼不会原地拐弯），转弯时轻微侧倾
-   *   4) 靠近玻璃提前向内打舵；靠近另一条鱼时做 3D 避让
+   *   1) 活动范围 = 卡片平面内的一个圆 + 高度区间，两个都是硬约束
+   *      （原来是 0.70×0.50 的椭圆，宽了以后横向容易顶出画面，所以改成圆）
+   *   2) 目标点只在圆内部 0.72 半径内随机取（留出余量，不贴边）
+   *   3) 朝目标游 + 限速转向（鱼不会原地拐弯），转弯时轻微侧倾
+   *   4) 越靠近边界，"向内"的修正越强（软约束，避免贴着边撞）
    *   5) 速度有快有慢（滑行/巡游/冲刺随机切换），摆尾速度跟游速联动
-   *   6) 每帧积分后夹回鱼缸内部；模型缩放固定，不受屏幕投影影响
+   *   6) 每帧积分之后再做一次硬投影：出圈就按比例拉回、高度夹到区间内
+   *      —— 所以无论受惊冲刺、掉帧、改范围、改大小，都不可能游出范围
    */
   AFRAME.registerComponent('fish-swim', {
     schema: {
       key: { type: 'string' },
       anim: { type: 'selector' },
-      radius: { type: 'number', default: 0.50 },    // 速度参考用的基准卡宽
+      radius: { type: 'number', default: 0.50 },    // 游动范围半径（卡片 = 1 单位；圆形）
+      yMin: { type: 'number', default: 0.32 },      // 悬浮高度区间
+      yMax: { type: 'number', default: 0.72 },
       speed: { type: 'number', default: 0.30 },     // 基准速度（单位/秒）
       turnRate: { type: 'number', default: 1.6 },   // 转弯系数：弧度/单位位移；1.6 ≈ 转弯半径 0.63 卡宽
       maxBank: { type: 'number', default: 10 * Math.PI / 180 },
-      bobSpeed: { type: 'number', default: 0.22 }   // 鱼在鱼缸高度方向换层的快慢
+      bobSpeed: { type: 'number', default: 0.5 }    // 上下起伏的快慢
     },
     init: function () {
       var self = this;
       this.rng = Math.random;
-      // 随机初始落点：同场两条鱼各自在不同高度、不同纵深出现，避免同时从中心冒出来。
+      // 随机初始落点：同场两条鱼不会从圆心同一点冒出来
       var startR = this.radii();
       var startA = this.rng() * Math.PI * 2;
-      var startK = 0.25 + this.rng() * 0.35;
-      var yLo = this.yMin();
-      var yHi = this.yMax();
-      var lane = this.data.key === 'koi2' ? 0.68 : 0.34;
+      var startK = 0.3 + this.rng() * 0.4;
       this.pos = {
         x: Math.cos(startA) * startR.x * startK,
-        y: yLo + (yHi - yLo) * lane,
+        y: (this.data.yMin + this.data.yMax) / 2,
         z: Math.sin(startA) * startR.z * startK
       };
-      // head 只表示水平面 X/Z 上的航向；垂直变化由 pitch 单独控制。
-      this.head = { x: -Math.sin(startA), z: Math.cos(startA) };
-      this.target = { x: 0, y: this.pos.y, z: 0 };
+      this.head = { x: 0, z: 1 };
+      this.target = { x: 0, z: 0 };
       this.targetTime = 0;
-      this.targetDuration = 4;
+      this.targetDuration = 3;
       this.heightPhase = this.rng() * Math.PI * 2;
-      this.verticalVelocity = 0;
-      this.pitch = 0;
-      this.tuning = { speedScale: 1, turnScale: 1, rangeScale: DEFAULT_RANGE_SCALE, animSpeedMax: 1, modelScale: DEFAULT_MODEL_SCALE, pcModelScale: DEFAULT_MODEL_SCALE, startleSpeed: 4 };
       this.speed = this.data.speed * 0.6;
       this.speedTarget = this.data.speed;
       this.stateTime = 0;
@@ -449,9 +453,11 @@
       this.bank = 0;
       this.startleUntil = 0;
       this.startleBurstUntil = 0;
-      this.edgeTime = 0;        // 贴在水平边界上多久了（超过阈值就换目标，不让它一直磨边）
-      this.edgeHit = false;     // 上一帧是不是被硬约束按回边界了
-      this.baseScale = this.el.object3D.scale.x;   // HTML 里写死的固定模型大小
+      this.edgeTime = 0;        // 贴在边界上多久了（超过阈值就掉头，不让它一直磨边）
+      this.edgeHit = false;     // 上一帧是不是被硬约束按回边界了（= 这一帧刚到边）
+      this.screenR = null;      // 屏幕适配出来的椭圆半径（卡宽），每 100ms 更新一次
+      this.tuning = { speedScale: 1, turnScale: 1, rangeScale: DEFAULT_RANGE_SCALE, animSpeedMax: 1, modelScale: DEFAULT_MODEL_SCALE, pcModelScale: DEFAULT_MODEL_SCALE, startleSpeed: 4 };
+      this.baseScale = this.el.object3D.scale.x;   // HTML 里写死的模型大小（鳌鱼 0.64 / 鲤鱼 0.55）
       this.appliedScale = 0;   // 0 表示还没写过缩放，第一帧一定会写一次
       this.hidden = true;
       // 隐藏这条鱼有两个坑，都不能踩：
@@ -462,11 +468,10 @@
       // 正确做法：只关掉 gltf 那一层（three 的 mesh）的渲染。渲染器不画它，tick 和骨骼
       // 动画照常跑，重新找到卡时一开就接着游。
       this.wantModelVisible = false;
+      this.fit = 1;          // 自适应缩放倍率（见 screenFit），只有打开自适应开关才会 < 1
+      this.adaptive = false;  // 「自适应：整幅构图一定留在画面内」，调试面板里开关
       this.pickTarget();
       instances[this.data.key] = this;
-      // 如果主控已经先一步进入鲤鱼/鳌鱼模式，组件晚初始化时也要自己亮起来，
-      // 否则会出现“只看到一条鱼/鱼缸里没有鱼”，刷新后才恢复的竞态。
-      if (app && app.activeKeys && app.activeKeys.indexOf(this.data.key) !== -1) this.show();
     },
     remove: function () {
       if (instances[this.data.key] === this) delete instances[this.data.key];
@@ -481,7 +486,7 @@
       var root = el && el.getObject3D('mesh');
       // 模型还没加载完时不要缓存兜底值，否则会永久停在 1.00
       if (!root) return 1;
-      // 每帧要问好几次（规避、间距、转弯半径、点击判定），采样一次算好缓存 0.25 秒。
+      // 每帧要问好几次（规避、间距、转弯半径、自适应），采样一次算好缓存 0.25 秒。
       // 不能长缓存：模型加载完、换模型、改缩放都会变。
       var now = performance.now();
       if (this.bodyLenAt && this.bodyLenValue && now - this.bodyLenAt < 250) return this.bodyLenValue;
@@ -510,9 +515,11 @@
      */
     dashSpeed: function () {
       var r = this.radii();
-      // 活动范围就是鱼缸本身，不再乘屏幕自适应倍率；只按鱼缸短边做安全封顶。
-      var v = this.data.speed * this.tuning.startleSpeed * this.tuning.speedScale * this.motionScale();
-      return Math.min(v, Math.min(r.x, r.z) * 4.5);
+      // 速度按"实际能游的范围"放大：范围是屏幕适配出来的，卡片小的时候范围会变大，
+      // 速度不跟着放大就会显得鱼在原地磨。基准＝0.5 卡宽（= 旋钮 5 时的老范围）。
+      var rangeBoost = Math.max(0.25, r.x / Math.max(0.05, this.baseRadius()));
+      var v = this.data.speed * this.tuning.startleSpeed * this.tuning.speedScale * rangeBoost;
+      return Math.min(v, Math.min(r.x, r.z) * 4);
     },
 
     /** 爆冲速度：受惊那一瞬间的瞬时速度（比持续冲刺快一截，然后很快落回来） */
@@ -521,70 +528,163 @@
       return Math.min(this.dashSpeed() * CONFIG.startleBurstMul, Math.min(r.x, r.z) * 6);
     },
 
+    /** 卡片坐标系（AR.js 的 marker）：活动范围是绕卡片中心算的 */
+    markerSpace: function () {
+      if (this._markerSpace && this._markerSpace.parent) return this._markerSpace;
+      var marker = document.getElementById('ar-marker');
+      this._markerSpace = (marker && marker.object3D) || null;
+      return this._markerSpace;
+    },
+
+    /** 基准半径（卡片单位）：屏幕适配算出来的倍率都乘在它上面 */
+    baseRadius: function () { return this.data.radius; },
+
     /**
-     * 鱼缸的水平活动范围（marker-local）：
-     *   X = 宽，Z = 纵深；Y 单独表示高度。
-     * 这里的半径只负责鱼中心点，四周留出安全边距，避免鱼头/鱼尾视觉上碰到玻璃。
+     * 这一帧真正用的活动范围（卡片平面内的椭圆，单位＝卡宽）。
+     * 由 screenK 决定：screenK 是"按当前画面算出、尽量铺满屏幕又不越界"的倍率，
+     * 所以卡片在画面里小的时候范围会自动变大、凑近到占满画面时又会自动收回来——
+     * 永远是"宽一点但不超出屏幕"。范围旋钮改的是目标占屏比例。
      */
     radii: function () {
-      var w = Math.max(0.05, Number(tankConfig.width) || TANK_DEFAULTS.width);
-      var d = Math.max(0.05, Number(tankConfig.depth) || TANK_DEFAULTS.depth);
-      var marginX = Math.min(0.08, w * 0.14);
-      var marginZ = Math.min(0.075, d * 0.16);
-      return {
-        x: Math.max(0.04, w / 2 - marginX),
-        z: Math.max(0.04, d / 2 - marginZ)
-      };
+      var r = this.screenR;
+      if (r && isFinite(r.x) && isFinite(r.z) && r.x > 0.05 && r.z > 0.05) {
+        return { x: r.x, z: r.z };
+      }
+      var b = this.baseRadius() * 5;               // 还没算出来时的兜底（≈ 老范围）
+      return { x: b, z: b * 0.86 };
     },
 
-    /** 鱼在鱼缸高度方向（marker-local +Y）内活动。 */
-    yMin: function () {
-      var h = Math.max(0.05, Number(tankConfig.height) || TANK_DEFAULTS.height);
-      return Math.max(0.045, h * 0.16);
-    },
-    yMax: function () {
-      var h = Math.max(0.05, Number(tankConfig.height) || TANK_DEFAULTS.height);
-      return Math.max(this.yMin() + 0.04, h * 0.84);
-    },
+    /** 悬浮高度区间 × 自适应缩放（构图整体等比缩放，比例不变） */
+    yMin: function () { return this.data.yMin * this.fit; },
+    yMax: function () { return this.data.yMax * this.fit; },
 
-    /** 模型最终缩放 = HTML 固定基准 × 手调大小；不再跟随屏幕、邻居或范围变化。 */
+    /** 模型最终缩放 = HTML 基准 × 手调大小 × 自适应缩放 */
     applyModelScale: function () {
       // PC 模式：桌面端（OBS 抓窗口那种）用 pcModelScale，现场用 modelScale，两边互不影响
       var scale = (app && app.pcMode) ? this.tuning.pcModelScale : this.tuning.modelScale;
-      var want = this.baseScale * scale;
+      if (this.data.key === 'aoyu') scale += AOYU_SCALE_BONUS;   // 鳌鱼始终比鲤鱼大一档
+      var want = this.baseScale * scale * this.fit;
       if (Math.abs(want - this.appliedScale) > 1e-4) {
         this.appliedScale = want;
         this.el.object3D.scale.setScalar(want);
       }
     },
 
-    /** 当前模型缩放（PC 模式走 PC 专用值）。 */
-    activeModelScale: function () {
-      var scale = (app && app.pcMode) ? this.tuning.pcModelScale : this.tuning.modelScale;
-      return isFinite(scale) && scale >= 0 ? scale : 1;
+    /**
+     * 以 k 倍画游动范围（连同悬浮高度），检查整圈是不是都在镜头前方并且留在画面内。
+     * 采样 24 个点：任何一点跑到镜头后面或者出画面都算装不下。
+     */
+    /** 采样校验：给定椭圆半径（卡宽）是否整圈都在画面内（相机前方 + NDC 不超上限） */
+    fitsRadii: function (rx, rz, camera, limitX, limitY) {
+      var y = (this.yMin() + this.yMax()) / 2;      // 用鱼实际的悬浮高度（含自适应缩放）
+      var space = this.markerSpace();
+      if (!space) return false;
+      for (var i = 0; i < SCREEN_FILL_SAMPLES; i++) {
+        var a = (i / SCREEN_FILL_SAMPLES) * Math.PI * 2;
+        tmpVec.set(Math.cos(a) * rx, y, Math.sin(a) * rz);
+        space.localToWorld(tmpVec);
+        // 镜头后面（相机空间 z >= 0）的点投影会翻号，不能拿来算
+        if (tmpVec2.copy(tmpVec).applyMatrix4(camera.matrixWorldInverse).z > -0.01) return false;
+        tmpVec.project(camera);
+        if (Math.abs(tmpVec.x) > limitX || Math.abs(tmpVec.y) > limitY) return false;
+      }
+      return true;
+    },
+
+    /** 范围被判定不可信时的日志：同一原因 2 秒内只打一条，方便真机上抓现场 */
+    warnField: function (why, dxPerUnit, dyPerUnit) {
+      var now = performance.now();
+      if (this._fieldWarnAt && now - this._fieldWarnAt < 2000 && this._fieldWarnWhy === why) return;
+      this._fieldWarnAt = now;
+      this._fieldWarnWhy = why;
+      console.warn('AOYU_FIELD_SKIP ' + why +
+        ' 每卡宽NDC=' + dxPerUnit.toFixed(4) + '/' + dyPerUnit.toFixed(4) +
+        ' 当前范围=' + (this.screenR ? this.screenR.x.toFixed(2) + '×' + this.screenR.z.toFixed(2) : '无'));
     },
 
     /**
-     * 水平运动尺度：鱼变大或鱼缸变宽/变深时，世界坐标里的合理游速也要一起放大。
-     * 取两者最大值而不是相乘，避免鱼和鱼缸同时放大 2× 时速度错误地变成 4×。
+     * 「两条鱼要放得下」的缩放上限（≤1；只有一条鱼时是 1）。
+     *
+     * 卡片占满画面时，按屏幕反推出来的活动范围可能只有 0.4 卡宽，而鱼有 1.45 卡宽长：
+     * 这种场地里两条鱼无论怎么游都会交叉叠在一起（物理上塞不下），只能把鱼按比例缩小到
+     * "两条鱼 + 一条间距"能塞进长轴。这条不受「自适应」开关影响 —— 它管的是会不会叠在一起。
      */
-    motionScale: function () {
-      var modelScale = this.activeModelScale();
-      var w = Math.max(0.05, Number(tankConfig.width) || TANK_DEFAULTS.width);
-      var d = Math.max(0.05, Number(tankConfig.depth) || TANK_DEFAULTS.depth);
-      var tankScale = Math.sqrt((w / TANK_DEFAULTS.width) * (d / TANK_DEFAULTS.depth));
-      var scale = Math.max(modelScale, tankScale);
-      if (!(scale > 0) || !isFinite(scale)) scale = 1;
-      return scale;
+    pairFit: function () {
+      if (!this.neighbors().length) return 1;
+      var fit = (this.fit > 0.05 && isFinite(this.fit)) ? this.fit : 1;
+      var lenBase = Math.max(0.1, this.measureBodyLength() / fit);   // 折算回 fit=1 时的身长
+      var r = this.radii();
+      var room = Math.max(r.x, r.z) * PAIR_ROOM_K * 2;
+      var want = room / (lenBase * PAIR_GAP_K);
+      if (!isFinite(want) || !(want > 0.12)) want = 0.12;
+      return want < 1 ? want : 1;
     },
 
-    /** 垂直换层尺度：鱼缸变高或鱼变大时，垂直位移速度也同步放大。 */
-    verticalMotionScale: function () {
-      var modelScale = this.activeModelScale();
-      var h = Math.max(0.05, Number(tankConfig.height) || TANK_DEFAULTS.height);
-      var scale = Math.max(modelScale, h / TANK_DEFAULTS.height);
-      if (!(scale > 0) || !isFinite(scale)) scale = 1;
-      return scale;
+    /**
+     * 自适应缩放（调试面板的「自适应」开关）：把"活动范围 + 鱼身"整幅构图缩到画面内。
+     * 只影响鱼的大小和悬浮高度 —— 活动范围本身已经按屏幕算好了（screenRadii），
+     * 这个开关是给"卡片在画面里占得太满"那种情况兜底的。
+     */
+    screenFit: function () {
+      var sceneEl = document.querySelector('a-scene');
+      var camera = sceneEl && sceneEl.camera;
+      if (!camera) return 1;
+      var r = this.radii();
+      var half = Math.max(0.1, this.measureBodyLength()) * 0.5;
+      var needX = r.x + half, needZ = r.z + half;
+      if (this.fitsRadii(needX, needZ, camera, SCREEN_FIT_LIMIT, SCREEN_FIT_LIMIT)) return 1;
+      var k = 1;
+      for (var i = 0; i < 12; i++) {
+        k *= 0.85;
+        if (this.fitsRadii(needX * k, needZ * k, camera, SCREEN_FIT_LIMIT, SCREEN_FIT_LIMIT)) return k;
+      }
+      return k;
+    },
+
+    /**
+     * 按当前相机位姿算"刚好铺到指定屏幕比例"的椭圆半径（单位＝卡宽）。
+     *
+     * 做法：量出"卡片中心 + 沿卡面 x / z 各一个基准半径"这三个点投影到屏幕后的跨度，
+     * 得到"每卡宽对应多少 NDC"，再反推横、纵各自能铺多宽 —— 所以椭圆会自己长成屏幕的形状
+     * （竖屏就是竖向长、横向短），并且永远贴着屏幕的边而不越界。
+     * 透视下线性外推会略偏大，所以留 10% 余量，再用采样校验兜一次。
+     */
+    screenRadii: function (limitX, limitY) {
+      var sceneEl = document.querySelector('a-scene');
+      var camera = sceneEl && sceneEl.camera;
+      var space = this.markerSpace();
+      if (!camera || !space) return null;
+      var unit = this.baseRadius();
+      var y = (this.yMin() + this.yMax()) / 2;
+      var o = new THREE.Vector3(0, y, 0);
+      var px = new THREE.Vector3(unit, y, 0);
+      var pz = new THREE.Vector3(0, y, unit);
+      space.localToWorld(o); space.localToWorld(px); space.localToWorld(pz);
+      if (tmpVec2.copy(o).applyMatrix4(camera.matrixWorldInverse).z > -0.01) return null;
+      o.project(camera); px.project(camera); pz.project(camera);
+      if (!isFinite(o.x) || !isFinite(px.x) || !isFinite(pz.y)) return null;
+      var dxPerUnit = Math.abs(px.x - o.x) / unit;      // 每卡宽 -> NDC x
+      var dyPerUnit = Math.abs(pz.y - o.y) / unit;      // 每卡宽 -> NDC y
+      if (dxPerUnit < MIN_NDC_PER_CARD || dyPerUnit < MIN_NDC_PER_CARD) {
+        this.warnField('卡片太小/位姿不可信', dxPerUnit, dyPerUnit);
+        return null;                                     // 不更新，沿用上一次的好值
+      }
+      var rx = dxPerUnit > 1e-6 ? limitX / dxPerUnit : unit;
+      var rz = dyPerUnit > 1e-6 ? limitY / dyPerUnit : unit;
+      // 透视外推偏大 + 手指/画面安全边距
+      rx *= 0.9; rz *= 0.9;
+      // 采样校验：整圈必须真的在画面里。以前只缩三次就收工，斜看时能返回 1000+ 卡宽的范围
+      // （鱼随后就顺着目标飞出去了），所以这里一直缩到装得下为止。
+      for (var i = 0; i < 40 && !this.fitsRadii(rx, rz, camera, limitX, limitY); i++) {
+        rx *= 0.85; rz *= 0.85;
+      }
+      if (!this.fitsRadii(rx, rz, camera, limitX, limitY)) {
+        this.warnField('怎么缩都装不下', dxPerUnit, dyPerUnit);
+        return null;
+      }
+      if (!(rx > 0.05) || !isFinite(rx)) rx = unit;
+      if (!(rz > 0.05) || !isFinite(rz)) rz = unit;
+      return { x: rx, z: rz };
     },
 
     /**
@@ -608,46 +708,22 @@
      * 权重>0 时会在转向方向里叠加这个分量，让两条鱼自己绕开，而不是硬顶。
      */
     separation: function (r) {
-      var out = { x: 0, y: 0, z: 0, w: 0 };
+      var out = { x: 0, z: 0, w: 0 };
       var others = this.neighbors();
       if (!others.length) return out;
       var bodyLen = this.measureBodyLength();
-      // 3D 避让半径：鱼缸不大时不能把整缸都算成禁区，按体长和鱼缸对角线取折中值。
-      var avoid = Math.max(0.28, Math.min(bodyLen * 1.8, Math.hypot(r.x, r.z) * 1.15));
+      // 避让半径：约 2.2 个身长；场地小的时候按场地收一下，免得全场都在互相躲
+      var avoid = Math.max(0.6, Math.min(bodyLen * 2.2, Math.min(r.x, r.z) * 1.5));
       for (var i = 0; i < others.length; i++) {
         var dx = this.pos.x - others[i].pos.x;
-        var dy = this.pos.y - others[i].pos.y;
         var dz = this.pos.z - others[i].pos.z;
-        var d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        var d = Math.sqrt(dx * dx + dz * dz);
         if (d > avoid) continue;
-        if (d < 1e-4) { dx = 1; dy = 0.35; dz = -0.25; d = Math.sqrt(1.1825); }
+        if (d < 1e-4) { dx = 1; dz = 0; d = 1e-4; }      // 完全重合时给一个确定方向
         var w = 1 - d / avoid;                            // 0（刚好在边界）→ 1（贴在一起）
         out.x += (dx / d) * w;
-        out.y += (dy / d) * w;
         out.z += (dz / d) * w;
         out.w += w;
-      }
-      return out;
-    },
-
-    /** 靠近鱼缸玻璃时产生的向内转向分量，提前打舵，不靠撞墙后硬拽。 */
-    wallSteer: function (r) {
-      var out = { x: 0, z: 0, w: 0 };
-      var marginX = Math.max(0.035, r.x * 0.22);
-      var marginZ = Math.max(0.028, r.z * 0.24);
-      if (this.pos.x > r.x - marginX) {
-        out.x -= (this.pos.x - (r.x - marginX)) / marginX;
-        out.w = Math.max(out.w, Math.abs(out.x));
-      } else if (this.pos.x < -r.x + marginX) {
-        out.x += ((-r.x + marginX) - this.pos.x) / marginX;
-        out.w = Math.max(out.w, Math.abs(out.x));
-      }
-      if (this.pos.z > r.z - marginZ) {
-        out.z -= (this.pos.z - (r.z - marginZ)) / marginZ;
-        out.w = Math.max(out.w, Math.abs(out.z));
-      } else if (this.pos.z < -r.z + marginZ) {
-        out.z += ((-r.z + marginZ) - this.pos.z) / marginZ;
-        out.w = Math.max(out.w, Math.abs(out.z));
       }
       return out;
     },
@@ -666,77 +742,51 @@
         // 不许交叉叠在一起：中心距离 ≥ 1.05 × 两条鱼的平均身长。
         // 以前是"身长×1.25 再被长半轴 0.85 封顶"，卡片离得近时封顶后只有 0.7 个身长，
         // 两条 1.45 卡宽长的鱼照样能交叉叠在一起（用户截图里那样）。
-        var minGap = Math.max(0.32,
+        var minGap = Math.max(0.45,
           Math.min(PAIR_GAP_K * (bodyLen + others[i].measureBodyLength()) * 0.5, cap));
         var dx = this.pos.x - others[i].pos.x;
         var dz = this.pos.z - others[i].pos.z;
-        var dy = this.pos.y - others[i].pos.y;
-        var d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        var d = Math.sqrt(dx * dx + dz * dz);
         if (d >= minGap) continue;
         if (d < 1e-4) { dx = 1; dz = 0; d = 1e-4; }
-        var push = (minGap - d) * 0.65;                   // 沿完整 3D 方向推开，必要时一条鱼从另一条上方/后方绕过去
+        var push = (minGap - d) * 0.7;                    // 两边各自往外推；这里已经是常态约束，推太狠会抖
         this.pos.x += (dx / d) * push;
-        this.pos.y += (dy / d) * push;
         this.pos.z += (dz / d) * push;
       }
     },
 
     /**
-     * 在鱼缸内部取下一个航点。
+     * 在椭圆内取一个目标点（默认 0.72 半径内）；maxK 给"已经贴边了，往中间瞄"用。
      *
-     * 不使用固定轨道，也不每帧追着一个点硬拐弯。每次换目标时只在当前航向的前方扇区内取点，
-     * 同时随机换一个高度和纵深，让鱼在鱼缸里真正三维穿行；如果目标点跑到玻璃附近，
-     * 会主动往缸内收，而不是等撞墙后硬拽。
+     * 同场有别的鱼时瞄"它对面那一侧"：以圆心为参照，挑跟邻居正好相反的方向，
+     * 所以两条鱼会各自守着一头，而不是都在中间绕来绕去（中间绕着绕着就贴一起了）。
+     * 邻居正好在圆心附近时方向没意义，这时退回随机方向。
      */
     pickTarget: function (maxK) {
       var r = this.radii();
-      var yLo = this.yMin();
-      var yHi = this.yMax();
-      var kMax = maxK || 0.88;
-      var heading = Math.atan2(this.head.x, this.head.z);
-      var ang = heading + (this.rng() - 0.5) * 2.45;
-      var k = kMax * (0.42 + Math.sqrt(this.rng()) * 0.58);
-      var tx = Math.cos(ang) * r.x * k;
-      var tz = Math.sin(ang) * r.z * k;
-
-      // 靠墙时不要把下一个目标继续选到墙外，直接把它拉回鱼缸内部。
-      if (this.pos.x > r.x * 0.64 && tx > this.pos.x) tx = r.x * (0.20 + this.rng() * 0.28);
-      if (this.pos.x < -r.x * 0.64 && tx < this.pos.x) tx = -r.x * (0.20 + this.rng() * 0.28);
-      if (this.pos.z > r.z * 0.64 && tz > this.pos.z) tz = r.z * (0.20 + this.rng() * 0.28);
-      if (this.pos.z < -r.z * 0.64 && tz < this.pos.z) tz = -r.z * (0.20 + this.rng() * 0.28);
-
-      // 两条鱼各自换层、换纵深，避免都挤在同一条水平线上。
+      var kMax = maxK || 0.72;
       var others = this.neighbors();
+      var ang = this.rng() * Math.PI * 2;
+      var k = Math.sqrt(this.rng()) * kMax;
       if (others.length) {
         var nx = 0, nz = 0;
-        for (var j = 0; j < others.length; j++) {
-          nx += others[j].pos.x;
-          nz += others[j].pos.z;
-        }
-        nx /= others.length;
-        nz /= others.length;
-        var un = nx / r.x;
-        var vn = nz / r.z;
+        for (var j = 0; j < others.length; j++) { nx += others[j].pos.x; nz += others[j].pos.z; }
+        nx /= others.length; nz /= others.length;
+        var un = nx / r.x, vn = nz / r.z;            // 邻居在椭圆归一化坐标里的位置
         var ul = Math.sqrt(un * un + vn * vn);
-        if (ul > 0.22) {
-          ang = Math.atan2(-vn, -un) + (this.rng() - 0.5) * 0.75;
-          tx = Math.cos(ang) * r.x * k;
-          tz = Math.sin(ang) * r.z * k;
-        }
+        // 目标点往外拉（别再往中间凑），方向按 maxK 等比缩放，贴边改瞄中间时依然有效
+        k = kMax * (0.72 + this.rng() * 0.28);
+        if (ul > 0.25) ang = Math.atan2(-vn, -un) + (this.rng() - 0.5) * 0.8;
       }
-
-      this.target.x = clamp(tx, -r.x * 0.9, r.x * 0.9);
-      this.target.z = clamp(tz, -r.z * 0.9, r.z * 0.9);
-      this.target.y = yLo + (yHi - yLo) * (0.18 + this.rng() * 0.64);
-      this.targetRn = k;
+      this.target.x = Math.cos(ang) * r.x * k;
+      this.target.z = Math.sin(ang) * r.z * k;
+      this.targetRn = k;                 // 目标点相对半径的位置（0=圆心 1=边界）
       this.targetTime = 0;
-
-      var dx = this.target.x - this.pos.x;
-      var dz = this.target.z - this.pos.z;
-      var far = Math.sqrt(dx * dx + dz * dz);
-      this.targetDuration = Math.max(3.2, Math.min(11, (far / Math.max(0.08, this.speed)) * 1.8 + 1.3));
+      // 时限按"游到那儿要多久"来定，另给 2.5 倍余量；范围放大后不再半路换目标。
+      var speedNow0 = Math.max(0.05, this.speed);
+      var far = Math.sqrt(this.target.x * this.target.x + this.target.z * this.target.z);
+      this.targetDuration = Math.max(3, (far / speedNow0) * 2.5);
     },
-
     tick: function (time, delta) {
       // 每帧对齐一次"这条鱼要不要画"。必须放在最前面：隐藏期间也要跑，
       // 因为模型是异步加载的，加载完成时这一行才能把它立刻关掉。
@@ -749,55 +799,74 @@
       if (!d) return;
       if (this.hidden) return;    // 位置保持不动，重新找到卡时接着往下游
 
-      // 固定缩放：只在手动大小倍率变化时写一次，不再被屏幕、邻居或活动范围带跑。
-      this.applyModelScale();
+      // 装不下就较快地收（约 0.3 秒），装得下就慢慢放回去——放太快会看到范围忽大忽小。
+      // 「两条鱼放得下」这条永远生效，「自适应」开关只管屏幕构图那一条。
+      var fitWant = this.adaptive ? Math.min(this.screenFit(), this.pairFit()) : this.pairFit();
+      if (Math.abs(fitWant - this.fit) > 0.004) {
+        this.fit += (fitWant - this.fit) * Math.min(1, d * (fitWant < this.fit ? 6 : 1));
+        if (!(this.fit > 0.05) || !isFinite(this.fit)) this.fit = fitWant;
+      } else if (this.fit !== fitWant) {
+        this.fit = fitWant;
+      }
+
+      // 活动范围按屏幕来：每 100ms 重算一次"铺满屏幕又不越界"的倍率（平滑跟随，避免抖）
+      this.screenTimer = (this.screenTimer || 0) + d;
+      if (this.screenTimer >= 0.1) {
+        this.screenTimer = 0;
+        // 旋钮含义：5（默认）≈ 铺到屏幕的 85%，8 ≈ 贴着安全边距的最大范围（0.92 / 0.88）
+        var fill = Math.max(0.15, Math.min(1, this.tuning.rangeScale / 5.9));
+        var want = this.screenRadii(SCREEN_FILL_MAX_X * fill, SCREEN_FILL_MAX_Y * fill);
+        if (want) {
+          if (!this.screenR) {
+            this.screenR = { x: want.x, z: want.z };
+          } else {
+            var k = Math.min(1, d * 6);          // 平滑跟随，避免镜头一动范围就跳
+            this.screenR.x += (want.x - this.screenR.x) * k;
+            this.screenR.z += (want.z - this.screenR.z) * k;
+          }
+        }
+      }
 
       var r = this.radii();
-      var yLo = this.yMin();
-      var yHi = this.yMax();
-      var motionScale = this.motionScale();
-      var verticalScale = this.verticalMotionScale();
-
-      // 目标点收紧到鱼缸内部 90% 的可用空间，给鱼身和转弯留余量。
+      // 目标点必须落在当前活动范围内。活动范围是每 100ms 跟着镜头重算的，
+      // 范围一缩小，之前挑的目标点就会跑到椭圆外面：鱼会一直顶着边界磨，
+      // 两条鱼还特别容易一起被挤到同一条边上（看着就是"黏在一起"）。
       var tn = Math.sqrt((this.target.x / r.x) * (this.target.x / r.x) +
                          (this.target.z / r.z) * (this.target.z / r.z));
-      if (tn > 0.9) {
-        var tk = 0.9 / tn;
+      if (tn > 0.85) {
+        var tk = 0.85 / tn;
         this.target.x *= tk;
         this.target.z *= tk;
         this.targetRn *= tk;
       }
-      this.target.y = clamp(this.target.y, yLo, yHi);
-
       // 注意：这里统一用 performance.now()，不要用 tick 的 time——
       // 两者时间原点在某些 WebView 里不一致，混用会把 1.1 秒的惊吓拖成十几秒。
       var nowMs = performance.now();
-      var wasBoosting = this.boosting;
       var boosting = nowMs < this.startleUntil;
-      if (wasBoosting && !boosting) {
+      if (this.boosting && !boosting) {
         console.log('AOYU_STARTLE_END 实际持续=' +
           Math.round(nowMs - (this.startleStartedAt || nowMs)) + 'ms 弹跳=' + (this.startleBounces || 0));
-        this.pickTarget();
       }
-
       var rn = Math.sqrt((this.pos.x / r.x) * (this.pos.x / r.x) +
-                         (this.pos.z / r.z) * (this.pos.z / r.z));   // 0=中心 1=水平边界
-      if (rn > 0.9) this.edgeTime += d; else this.edgeTime = 0;
-      var hitEdge = this.edgeHit || rn > 0.97;
+                         (this.pos.z / r.z) * (this.pos.z / r.z));   // 0=中心 1=边界
+      if (rn > 0.97) this.edgeTime += d; else this.edgeTime = 0;
+      // 上一帧被硬约束按回边界 = 真的撞到范围边了（比只看 rn 更准，尤其是自适应在缩放时）
+      var hitEdge = this.edgeHit || rn > 0.95;
       this.edgeHit = false;
-      var snapTurn = false;
+      var snapTurn = false;      // true = 这一帧原地掉头（不走"转弯半径"限制）
       var dx = this.target.x - this.pos.x;
       var dz = this.target.z - this.pos.z;
       var dist = Math.sqrt(dx * dx + dz * dz);
       this.targetTime += d;
       var dirX, dirZ;
-
       if (boosting && this.startleDir) {
-        // 冲刺：不追目标点，朝逃跑方向直着窜；窜到活动边界的 95% 就收。
+        // 冲刺：不追目标点，朝逃跑方向直着窜；窜到活动边界的 95% 就收
         dirX = this.startleDir.x;
         dirZ = this.startleDir.z;
-        var outNX = this.pos.x / (r.x * r.x);
-        var outNZ = this.pos.z / (r.z * r.z);
+        // 受惊期间撞到边界：**马上**原地掉头，换一个朝内的随机方向接着窜。
+        // 不再等爆冲结束——之前要等 180ms 才掉头，看着就是贴着边磨一小会儿。
+        // 加一个"当前方向朝外"的判断：掉头之后方向已经朝内，就不会在边上反复翻。
+        var outNX = this.pos.x / (r.x * r.x), outNZ = this.pos.z / (r.z * r.z);
         if (hitEdge && (this.startleDir.x * outNX + this.startleDir.z * outNZ) > 0) {
           var bounce = this.bounceDirection();
           this.startleDir = { x: bounce.x, z: bounce.z };
@@ -805,161 +874,142 @@
           dirZ = bounce.z;
           snapTurn = true;
           this.edgeTime = 0;
-          this.startleBurstUntil = nowMs + 120;
+          this.startleBurstUntil = nowMs + 120;   // 掉头后再给一小下爆冲，像弹开一样
           this.startleBounces = (this.startleBounces || 0) + 1;
           console.log('AOYU_BOUNCE 受惊撞边界掉头');
         }
       } else {
-        // 正常巡游：朝下一个航点游，并在靠近玻璃/另一条鱼时提前打舵。
-        if ((dist < 0.12 && Math.abs(this.target.y - this.pos.y) < 0.08) ||
-            this.targetTime > this.targetDuration) {
+        // 正常巡游：朝目标 + 越靠边越强的向内修正
+        if (dist < 0.12 || this.targetTime > this.targetDuration) {
           this.pickTarget();
-          dx = this.target.x - this.pos.x;
-          dz = this.target.z - this.pos.z;
-          dist = Math.sqrt(dx * dx + dz * dz);
-        } else if (rn > 0.88 && this.targetRn > 0.56) {
+        } else if (rn > 0.9 && this.targetRn > 0.6) {
+          // 已经贴在边上了，而目标点也偏外——直接改瞄中心附近，别在边上游来游去
           this.pickTarget(0.45);
-          dx = this.target.x - this.pos.x;
-          dz = this.target.z - this.pos.z;
-          dist = Math.sqrt(dx * dx + dz * dz);
         }
         dirX = dist > 1e-4 ? dx / dist : this.head.x;
         dirZ = dist > 1e-4 ? dz / dist : this.head.z;
-
-        var wall = this.wallSteer(r);
-        if (wall.w > 0) {
-          dirX += wall.x * 1.65;
-          dirZ += wall.z * 1.65;
+        if (rn > 0.75) {
+          var back = Math.min(1, (rn - 0.75) / 0.25) * 2.0;
+          var len = Math.sqrt(this.pos.x * this.pos.x + this.pos.z * this.pos.z) || 1;
+          dirX -= (this.pos.x / len) * back;
+          dirZ -= (this.pos.z / len) * back;
         }
-        if (this.edgeTime > 0.8) {
-          // 不是瞬间硬掰 180°，而是把目标拉回缸内，并给转向一个明显的向内偏置。
-          this.pickTarget(0.40);
-          dirX = -this.pos.x / Math.max(0.01, r.x) + this.head.x * 0.35;
-          dirZ = -this.pos.z / Math.max(0.01, r.z) + this.head.z * 0.35;
+        if (this.edgeTime > 0.35) {
+          // 贴边磨了 0.35 秒还出不来：直接原地掉头游回中间（受惊时同理，只是更快）
+          var bounce2 = this.bounceDirection();
+          dirX = bounce2.x;
+          dirZ = bounce2.z;
+          snapTurn = true;
           this.edgeTime = 0;
+          console.log('AOYU_BOUNCE 贴边掉头');
         }
       }
-
-      // 两条鱼互相避让：把远离另一条鱼的分量叠加到水平转向里。
+      if (this.boosting && !boosting) this.pickTarget();   // 冲刺刚结束：挑个新目标继续巡游
+      // 互相规避：把"远离另一条鱼"的分量叠加进期望方向（越近越强）
       var sep = this.separation(r);
       if (sep.w > 0) {
-        dirX += sep.x * 1.8;
-        dirZ += sep.z * 1.8;
-        // 另一条鱼离得很近时，同时让目标高度错开，避免两条鱼永远在同一层打转。
-        if (Math.abs(sep.y) > 0.01) {
-          this.target.y = clamp(this.target.y + sep.y * 0.32, yLo, yHi);
-        }
+        dirX += sep.x * 1.7;
+        dirZ += sep.z * 1.7;
       }
       var dl = Math.sqrt(dirX * dirX + dirZ * dirZ) || 1;
-      dirX /= dl;
-      dirZ /= dl;
+      dirX /= dl; dirZ /= dl;
 
-      // 限速转向 + 侧倾：转弯半径跟鱼的身长/鱼缸大小关联，不再原地瞬间掉头。
+      // 限速转向 + 侧倾。
+      // 关键：最大转向角速度**跟游速挂钩**（≈ 恒定转弯半径），不再用固定角速度——
+      // 固定角速度的毛病是鱼慢下来时也能原地掉头，像死鱼；真实鱼速度越低转得越缓。
       var cur = Math.atan2(this.head.x, this.head.z);
       var want = Math.atan2(dirX, dirZ);
       var diff = ((want - cur + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
       var speedNow = Math.max(this.speed, 0.04);
-      var bodyLen = this.measureBodyLength();
-      var turnRadius = Math.max(0.12,
-        Math.min(bodyLen * 0.82, Math.max(0.18, Math.min(r.x, r.z) * 1.25)));
-      if (!(turnRadius > 0.05) || !isFinite(turnRadius)) turnRadius = 0.24;
-      if (boosting) turnRadius *= Math.max(1.4, this.tuning.startleSpeed * 0.55);
-      this.turnRadius = turnRadius;
-      var maxTurn = Math.max(0.16, speedNow / turnRadius) * this.tuning.turnScale * d;
-      // 靠玻璃时允许稍微快一点的转向修正，但不使用整帧硬跳变。
-      if (rn > 0.85) maxTurn = Math.max(maxTurn, 2.4 * d);
+      // 转弯半径跟**鱼自己的身长**挂钩：鱼有多大，转弯半径就该有多大。
+      // 之前半径固定 0.63 卡宽，而这条鱼放大后身长 2.9 卡宽——一条 2.9 长的鱼在
+      // 半径 0.63 的圈里掉头，看着就是"原地 180°"。
+      var bodyLen = this.measureBodyLength();          // 卡宽
+      // 半径两头都要顾：
+      //   上限：身长 × 1.25（鱼越大转弯半径越大，才不像原地掉头）
+      //   下限：场地短半轴 × 0.6（场地小的时候必须能在里面转弯，
+      //         否则半径超过场地，鱼就只会绕着码转圈——实测半径 4.07 > 场地 2.5 就是这样）
+      var turnRadius = Math.min(bodyLen * 1.25, Math.min(r.x, r.z) * 0.6);
+      if (!(turnRadius > 0.05) || !isFinite(turnRadius)) turnRadius = 0.6;
+      // 冲刺时转弯半径跟速度一起放大：角速度≈不变，所以是"直线窜出去"，
+      // 而不是旧版那样在原地快速打转（角速度也乘 3.2）。
+      if (boosting) turnRadius *= Math.max(1.5, this.tuning.startleSpeed * 0.7);
+      this.turnRadius = turnRadius;                    // 调试面板显示真实值
+      var maxTurn = Math.max(0.12, speedNow / turnRadius) * this.tuning.turnScale * d;
+      // 贴边时给一个固定角速度兜底：正常巡游转角速度跟速度挂钩（转弯半径恒定，才不像原地转），
+      // 但贴到边界上速度已经很低，那时转不过来，就会被硬约束按在边上蹭很久。
+      if (rn > 0.85) {
+        var edgeTurn = Math.min(1, (rn - 0.85) / 0.15) * EDGE_TURN_RATE * d;
+        if (edgeTurn > maxTurn) maxTurn = edgeTurn;
+      }
       var turn = Math.max(-maxTurn, Math.min(maxTurn, diff));
-      if (snapTurn) { turn = diff; this.bank = 0; }
+      if (snapTurn) { turn = diff; this.bank = 0; }   // 原地掉头：这一帧直接转过去
       var ang = cur + turn;
       this.head.x = Math.sin(ang);
       this.head.z = Math.cos(ang);
       var bankTarget = maxTurn > 1e-6 ? (turn / maxTurn) * this.data.maxBank : 0;
       this.bank += (bankTarget - this.bank) * Math.min(1, d / 0.25);
 
-      // 速度：巡游/滑行随机切换，转弯时自动收一点油；速度只影响运动，不影响模型缩放。
+      // 速度：滑行/巡游/冲刺随机切换；受惊时整体加速
       this.stateTime += d;
       if (this.stateTime >= this.stateDuration) {
         this.stateTime = 0;
-        this.stateDuration = 1.8 + this.rng() * 3.2;
-        this.speedTarget = this.data.speed * (0.58 + this.rng() * 0.72);
+        this.stateDuration = 1.2 + this.rng() * 2.5;
+        this.speedTarget = this.data.speed * (0.45 + this.rng() * 1.1);
       }
+      // 速度按"实际能游的范围"线性放大：范围是按卡片宽度算的，卡片印小、范围调到 8 倍时，
+      // 若速度不变，鱼要花 8 倍时间才能游完一圈——看着就是"卡在原地游不起来"；
+      // 反过来，自适应把范围缩小之后速度也要跟着缩，否则鱼会在缩小的圈里狂转。
+      // 两种情况都靠这一个系数，保证"游完一圈的时间"与范围无关。
+      var rangeBoost = Math.max(0.25, r.x / Math.max(0.05, this.baseRadius()));
       var dash = this.dashSpeed();
-      var turnSlow = 1 - Math.min(0.32, Math.abs(diff) / Math.PI * 0.38);
       if (boosting && nowMs < this.startleBurstUntil) {
-        var kBurst = (this.startleBurstUntil - nowMs) / CONFIG.startleBurstMs;
+        // 爆冲阶段：速度按曲线从爆冲值落回持续冲刺值。
+        // 这一段直接写速度、不走加速度积分——积分出来的曲线开头不够陡。
+        var kBurst = (this.startleBurstUntil - nowMs) / CONFIG.startleBurstMs;   // 1 → 0
         this.speed = dash + (this.burstSpeed() - dash) * Math.max(0, Math.min(1, kBurst));
       } else {
-        var wantSpeed = boosting
-          ? Math.max(dash, this.speedTarget * this.tuning.speedScale * motionScale * 1.35)
-          : this.speedTarget * this.tuning.speedScale * motionScale * turnSlow;
-        var over = this.speed > wantSpeed * 1.3;
-        var accel = wantSpeed > this.speed ? (boosting ? 8 : 1.15) : (over ? 2.8 : 0.8);
-        accel *= motionScale;   // 速度放大后，加速时间仍保持一致，不会显得笨重
-        this.speed += Math.max(-accel * d, Math.min(accel * d, wantSpeed - this.speed));
+        var want_speed = boosting
+          ? Math.max(dash, this.speedTarget * this.tuning.speedScale * rangeBoost * 1.5)
+          : this.speedTarget * this.tuning.speedScale * rangeBoost;
+        // 冲刺时加速要猛；冲刺结束后速度远高于巡航，收油也要明显，不然会一路滑出去
+        var over = this.speed > want_speed * 1.3;
+        var accel = (want_speed > this.speed ? (boosting ? 9 : 1.2) : (over ? 3.2 : 0.9)) *
+          Math.max(1, rangeBoost * 0.6);
+        this.speed += Math.max(-accel * d, Math.min(accel * d, want_speed - this.speed));
       }
-      if (!(this.speed > 0)) this.speed = 0;
+      if (!(this.speed > 0)) this.speed = 0;            // 同时挡住 NaN 与负数
 
-      // 垂直换层：目标是缓慢变化的高度，不让鱼像浮标一样机械上下摆。
-      this.heightPhase += d * this.data.bobSpeed * 0.8 * verticalScale;
-      var heightWave = Math.sin(this.heightPhase) *
-        Math.min(0.018 * verticalScale, (yHi - yLo) * 0.12);
-      var wantY = clamp(this.target.y + heightWave, yLo, yHi);
-      var wantVy = clamp((wantY - this.pos.y) * 1.8 * verticalScale,
-        -0.28 * verticalScale, 0.28 * verticalScale);
-      this.verticalVelocity += (wantVy - this.verticalVelocity) *
-        Math.min(1, d * 2.2 * Math.sqrt(verticalScale));
-
-      // 积分。
+      // 积分 + 高度起伏
       this.pos.x += this.head.x * this.speed * d;
       this.pos.z += this.head.z * this.speed * d;
-      this.pos.y += this.verticalVelocity * d;
+      this.heightPhase += d * this.data.bobSpeed;
+      var mid = (this.yMin() + this.yMax()) / 2;
+      var amp = (this.yMax() - this.yMin()) / 2 * 0.8;
+      this.pos.y = mid + Math.sin(this.heightPhase) * amp;
 
-      // 硬约束：鱼中心始终留在鱼缸内；碰到玻璃后把下一个航点拉回缸内。
-      if (this.pos.x > r.x) { this.pos.x = r.x; this.edgeHit = true; this.target.x = -r.x * 0.35; }
-      else if (this.pos.x < -r.x) { this.pos.x = -r.x; this.edgeHit = true; this.target.x = r.x * 0.35; }
-      if (this.pos.z > r.z) { this.pos.z = r.z; this.edgeHit = true; this.target.z = -r.z * 0.35; }
-      else if (this.pos.z < -r.z) { this.pos.z = -r.z; this.edgeHit = true; this.target.z = r.z * 0.35; }
-      if (this.pos.y > yHi) { this.pos.y = yHi; this.verticalVelocity = Math.min(0, this.verticalVelocity); this.target.y = yLo + (yHi - yLo) * 0.45; }
-      else if (this.pos.y < yLo) { this.pos.y = yLo; this.verticalVelocity = Math.max(0, this.verticalVelocity); this.target.y = yLo + (yHi - yLo) * 0.55; }
-
-      // 最后一道保底：两条鱼不许叠在一起。用完整 3D 方向推开，然后再夹回鱼缸。
+      // 硬约束：出圈按比例拉回，高度夹进区间
+      var out = Math.sqrt((this.pos.x / r.x) * (this.pos.x / r.x) +
+                          (this.pos.z / r.z) * (this.pos.z / r.z));
+      if (out > 1) { this.pos.x /= out; this.pos.z /= out; this.edgeHit = true; }
+      this.pos.y = Math.max(this.yMin(), Math.min(this.yMax(), this.pos.y));
+      // 最后一道保底：两条鱼不许叠在一起。放在夹紧之后 —— 夹紧会把它俩拉近，
+      // 放在前面等于白做。间距上限由 pairFit 保证塞得下，所以最多只是略微出圈一点点。
       this.enforceGap(r);
-      this.pos.x = Math.max(-r.x, Math.min(r.x, this.pos.x));
-      this.pos.z = Math.max(-r.z, Math.min(r.z, this.pos.z));
-      this.pos.y = clamp(this.pos.y, yLo, yHi);
 
-      // 写进场景。墙面的局部坐标是 X宽/Y高/Z深；AR marker 的实际局部轴是
-      // X宽/Y纵深/Z高度，所以要应用和 cube 相同的 X 轴 -90° 映射。
-      var pitchTarget = Math.atan2(this.verticalVelocity, Math.max(this.speed, 0.12)) * 0.55;
-      this.pitch += (pitchTarget - this.pitch) * Math.min(1, d * 4);
-      var tankH = Math.max(0.05, Number(tankConfig.height) || TANK_DEFAULTS.height);
-      var tankD = Math.max(0.05, Number(tankConfig.depth) || TANK_DEFAULTS.depth);
-      if (window.AOYU_VIRTUAL_SCENE) {
-        // tools/fish-scene-test.html 是普通 A-Frame 场景，保持 Y-up。
-        this.el.object3D.position.set(this.pos.x, this.pos.y, this.pos.z);
-        tmpForward.set(this.head.x, this.pitch, this.head.z);
-        tmpUp.set(0, 1, 0);
-      } else {
-        // 墙面坐标 -> marker-local：宽不变，高度变到 -Z，纵深变到 +Y。
-        this.el.object3D.position.set(this.pos.x, this.pos.z + tankD / 2, tankH / 2 - this.pos.y);
-        tmpForward.set(this.head.x, this.head.z, -this.pitch);
-        tmpUp.set(0, 0, -1);
-      }
-      if (tmpForward.lengthSq() < 1e-6) tmpForward.set(0, 0, 1);
-      tmpForward.normalize();
-      tmpUp.addScaledVector(tmpForward, -tmpUp.dot(tmpForward)).normalize();
-      tmpRight.crossVectors(tmpUp, tmpForward).normalize();
-      tmpBasis.makeBasis(tmpRight, tmpUp, tmpForward);
-      tmpQuat.setFromRotationMatrix(tmpBasis);
-      tmpQuatBank.setFromAxisAngle(AXIS_Z, this.bank);
-      this.el.object3D.quaternion.copy(tmpQuat).multiply(tmpQuatBank);
+      // 写进场景：朝向 = 航向，侧倾 = 转弯
+      this.applyModelScale();
+      this.el.object3D.position.set(this.pos.x, this.pos.y, this.pos.z);
+      this.el.object3D.quaternion.setFromEuler(new THREE.Euler(0, ang, this.bank, 'YXZ'));
 
-      // 摆尾速度跟实际游速联动；模型缩放不变。
+      // 摆尾：以游速为主，但别再压到半速——之前是 ratio(下限 0.5)×倍率，
+      // 鱼在滑行时只有基准速度的 0.45 倍，看起来就是"尾巴慢吞吞"。
+      // 现在改成 0.9 + ratio×0.8（滑行也至少 1.2 倍），上限放到 3.4。
       var animator = this.animator();
       var ratio = this.speed / (this.data.speed || 1);
-      var tail = Math.max(1.15, Math.min(3.4, 0.85 + ratio * 0.85)) * this.tuning.animSpeedMax;
-      if (!(tail > 0) || !isFinite(tail)) tail = 1;
-      if (animator) animator.data.speed = tail * (boosting ? 1.55 : 1);
+      var tail = Math.max(1.2, Math.min(3.4, 0.9 + ratio * 0.8)) * this.tuning.animSpeedMax;
+      if (!(tail > 0) || !isFinite(tail)) tail = 1;      // 摆尾倍率绝不能是 NaN/0：混音器时间一旦变 NaN 就永久停住
+      if (animator) animator.data.speed = tail * (boosting ? 1.6 : 1);
 
       this.boosting = boosting;
       this.moving = this.speed > 0.02;
@@ -1056,23 +1106,14 @@
     status: function () {
       var r = this.radii();
       return {
-        posture: { name: '鱼缸内三维漫游', tiltDeg: 0 },
+        posture: { name: '贴卡平面（有界漫游）', tiltDeg: 0 },
         tuning: this.tuning,
         state: this.boosting ? '受惊冲刺' : (this.moving ? '巡游' : '悬停'),
         radius: r.x.toFixed(2),
-        radiusZ: r.z.toFixed(2),
+        fit: this.fit,
         bodyLen: this.measureBodyLength(),
         turnRadius: (this.turnRadius || 0) / Math.max(0.2, this.tuning.turnScale),
-        heightRange: this.yMin().toFixed(2) + '~' + this.yMax().toFixed(2),
-        tankWidth: Number(tankConfig.width).toFixed(2),
-        tankHeight: Number(tankConfig.height).toFixed(2),
-        tankDepth: Number(tankConfig.depth).toFixed(2),
-        tankBaseWidth: Number(tankConfig.width).toFixed(2),
-        tankBaseHeight: Number(tankConfig.height).toFixed(2),
-        tankBaseDepth: Number(tankConfig.depth).toFixed(2),
-        tankCustom: !!tankConfig.custom,
-        motionScale: this.motionScale().toFixed(2),
-        verticalMotionScale: this.verticalMotionScale().toFixed(2),
+        height: this.yMin().toFixed(2) + '~' + this.yMax().toFixed(2),
         t: this.speed.toFixed(2),
         pos: this.el.object3D.position
       };
@@ -1084,38 +1125,17 @@
    * ========================================================================= */
   app = {
     markerActive: false,
-    activeKeys: ['koi', 'koi2'],   // 现在只有鲤鱼：两条同时在场
+    targetMode: null,     // 'aoyu' | 'koi'
+    activeKeys: [],       // 当前在场的鱼（鲤鱼模式两条）
+    forceMode: null,      // 调试强制
     offsetMs: 0,          // 调试时间偏移
+    adaptive: false,      // 自适应：整幅构图一定留在画面内（默认关，保持按卡宽的固定比例）
     pcMode: false,        // PC 模式：桌面端（OBS 抓窗口）用调好的 pcModelScale 大小
-    tankVisible: false,   // 调试：把鱼游动的立体范围（鱼缸）画出来
     hitBoxVisible: false, // 调试：把命中包围盒画出来
     transitionTimer: null,
     switchTimer: null,
     lastNoteIndex: -1,
     players: [],
-    // 麦克风瞬态检测：进入 AR 时自动申请权限，抓大鼓这类短促强峰。
-    micEnabled: false,
-    micStarting: false,
-    micStream: null,
-    micSource: null,
-    micAnalyser: null,
-    micContext: null,
-    micTimer: null,
-    micLevel: 0,              // 当前峰值，0..1
-    micRms: 0,
-    micCrest: 0,              // peak / rms，越高越像鼓点/瞬态
-    micBaseline: 0.01,        // 缓慢跟随现场底噪/持续音乐
-    micThreshold: 0.50,       // 最终现场峰值触发线
-    micCooldown: 0.45,        // 两次鼓点触发的最小间隔（秒）
-    micLastTrigger: 0,
-    micIgnoreUntil: 0,        // 启动后的短暂校准期，避免点“进入”的声音误触发
-    micTriggerCount: 0,
-    micUiAt: 0,
-    micError: '',
-    micSamples: null,
-    micStreamHandlers: null,
-    // AR.js pattern 识别阈值：越低越容易识别，但误识别/抖动也会增加。
-    patternConfidence: 0.05,
 
     init: function () {
       var self = this;
@@ -1152,10 +1172,9 @@
       this.initCamera();
       this.bindStartOverlay();
       this.bindDebugPanel();
-      this.bindTankConfigLive();
       this.startFpsCounter();
       this.applySavedTuning();
-      this.enterKoi();
+      this.updateTimeMode();
       console.log('AOYU_AR_READY');
     },
 
@@ -1226,13 +1245,12 @@
         if (button.disabled) return;
         self.resumeAudio();
         button.disabled = true;
-        button.textContent = '正在请求摄像头和麦克风…';
+        button.textContent = '正在打开相机…';
         console.log('AOYU_START_TAP');
         // 启动页先留着：AR.js 的 video 刚插进 DOM 时还没定尺寸，那一刻会看到
         // "小画面 + 四周黑边"，随后才被拉到 cover。等 onCameraLive 再收，就不会看到这段过渡。
         self.pendingStart = true;
         if (window.AOYU_USE_IMAGE_TRACKER) {
-          self.startMic({ source: 'startup' });
           overlay.classList.add('hidden');
           self.pendingStart = false;
           // 相机交给 image-tracker；它开不起来时会把提示写在 #ar-error 上，
@@ -1243,18 +1261,15 @@
         }
         var video = self.findArVideo();
         if (video && self.isVideoLive(video)) {
-          self.startMic({ source: 'startup' });
           // 相机在点按钮之前就已经就绪（AR.js 一加载就开相机，这是常态）：
           // 直接进。这里不能走 onCameraLive——它开头有 if (cameraReady) return，
           // 而 cameraReady 早就被置过了，会直接把启动页卡住。
           self.closeStartOverlay();
           self.onCameraLive();
         } else if (video && video.srcObject) {
-          self.startMic({ source: 'startup' });
           self.attachStream(video, video.srcObject);   // 有流但还没出画面：踢一下
         } else {
-          // 摄像头和麦克风放在同一次 getUserMedia 里申请，手机端只弹一轮权限。
-          self.openCameraByGesture(true);
+          self.openCameraByGesture();
         }
         // 兜底：8 秒还没画面就报错并把启动页收掉，不让人干等
         setTimeout(function () {
@@ -1266,7 +1281,7 @@
       var enable = function () {
         if (!button.disabled) return;
         button.disabled = false;
-        button.textContent = '进入稻田国潮 AR';
+        button.textContent = '“鳌运”请回家';
         console.log('AOYU_START_READY');
       };
       if (assets) {
@@ -1352,9 +1367,7 @@
       window.addEventListener('camera-error', function (event) {
         self.showGate((event && (event.error || (event.detail && event.detail.error))) || null);
       });
-      this.gateEl.addEventListener('click', function () {
-        self.openCameraByGesture(!self.micEnabled && !self.micError);
-      });
+      this.gateEl.addEventListener('click', function () { self.openCameraByGesture(); });
 
       // 记录视频尺寸变化：iPhone 靠近时系统自动切镜头会走这里，日志里能直接看出来
       window.addEventListener('arjs-video-loaded', function (event) {
@@ -1493,15 +1506,12 @@
       if (!renderer) return;
       var canvas = renderer.domElement;
       var ratio = renderer.getPixelRatio ? renderer.getPixelRatio() : 1;
-      // AR.js 会把 video 和 canvas 一起按 cover 后的尺寸设置。
-      // 这里必须跟随它们的 CSS 尺寸，不能单独用 window 宽高，否则 3D 投影和相机画面会错位。
-      var rect = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : null;
-      var w = Math.max(1, (rect && rect.width) || window.innerWidth || 0);
-      var h = Math.max(1, (rect && rect.height) || window.innerHeight || 0);
+      var w = Math.max(1, window.innerWidth || 0);
+      var h = Math.max(1, window.innerHeight || 0);
       var wantW = Math.floor(w * ratio);
       var wantH = Math.floor(h * ratio);
       if (canvas.width === wantW && canvas.height === wantH) return;
-      renderer.setSize(w, h, false);          // false：CSS 尺寸由 AR.js 控制
+      renderer.setSize(w, h, false);          // false：CSS 尺寸由样式表控制（100%）
       console.log('AOYU_CANVAS_SIZE', canvas.width + '×' + canvas.height, '视口=' + w + '×' + h);
     },
 
@@ -1587,8 +1597,10 @@
         video.style.setProperty('position', 'fixed', 'important');
         video.style.setProperty('top', '0', 'important');
         video.style.setProperty('left', '0', 'important');
-        // width/height/margins 留给 AR.js 的 onResizeElement() 管理；
-        // 这里只恢复层级，避免 video 与 canvas 的 cover 尺寸不一致。
+        video.style.setProperty('width', '100%', 'important');
+        video.style.setProperty('height', '100%', 'important');
+        video.style.setProperty('margin', '0', 'important');
+        video.style.setProperty('object-fit', 'cover', 'important');
         video.style.setProperty('z-index', '0', 'important');
         if (video.tagName === 'VIDEO') {
           video.setAttribute('playsinline', '');
@@ -1648,12 +1660,12 @@
       this.errorEl.textContent = '';
       this.gateEl.classList.remove('show');
       this.hintEl.classList.remove('hidden');
-      this.hintEl.textContent = '把鲤鱼识别码放进画面';
+      this.hintEl.textContent = '把整张鳌鱼二维码放进画面';
       console.log('AOYU_CAMERA_LIVE');
     },
 
     /** 只有用户点过之后才会走到这里：这一步在"用户手势"里，iOS/微信才肯弹权限、才给流 */
-    openCameraByGesture: function (withAudio) {
+    openCameraByGesture: function () {
       var self = this;
       this.errorEl.textContent = '';
       this.gateEl.classList.remove('show');
@@ -1661,59 +1673,16 @@
         this.showCameraError({ name: 'NotSupported' });
         return;
       }
-      var wantAudio = withAudio === true;
-      var video = { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } };
-      var audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
-      if (wantAudio) {
-        this.micError = '';
-        this.micStarting = true;
-        this.setAudioSessionType('play-and-record');
-        this.syncMicControls();
-      }
-
-      var open = function (audioConstraints) {
-        return navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: video });
-      };
-
-      open(wantAudio ? audio : false).catch(function (error) {
-        if (!wantAudio) throw error;
-        // 麦克风被拒绝或占用时不能拖死 AR：记录麦克风错误，立刻重试纯视频。
-        self.failMic(error);
-        console.warn('AOYU_MIC_CAMERA_FALLBACK_VIDEO_ONLY', error && error.name);
-        return open(false);
+      navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }
       }).then(function (stream) {
-        var audioTracks = stream.getAudioTracks ? stream.getAudioTracks() : [];
-        var videoTracks = stream.getVideoTracks ? stream.getVideoTracks() : [];
-        var videoStream = stream;
-
-        if (wantAudio && audioTracks.length && videoTracks.length && window.MediaStream) {
-          // 音轨只交给分析器，视频轨只交给 AR.js；关麦克风时不会误杀摄像头。
-          var microphoneStream = new MediaStream(audioTracks);
-          videoStream = new MediaStream(videoTracks);
-          try {
-            self.attachMicStream(microphoneStream, { source: 'startup-combined' });
-          } catch (error) {
-            microphoneStream.getTracks().forEach(function (track) { track.stop(); });
-            self.failMic(error);
-          }
-        } else if (wantAudio && audioTracks.length) {
-          try {
-            self.attachMicStream(stream, { source: 'startup-combined' });
-          } catch (error) {
-            self.failMic(error);
-          }
-        } else if (wantAudio) {
-          self.micStarting = false;
-          self.micError = '麦克风没有返回音轨';
-          self.syncMicControls();
-        }
-
-        var videoEl = self.findArVideo();
-        if (!videoEl) {
-          self.pendingStream = videoStream; // AR.js 连 video 元素都还没建出来，等它建好再接
+        var video = self.findArVideo();
+        if (!video) {
+          self.pendingStream = stream;      // AR.js 连 video 元素都还没建出来，等它建好再接
           return;
         }
-        self.attachStream(videoEl, videoStream);
+        self.attachStream(video, stream);
       }).catch(function (error) {
         self.showCameraError(error);
       });
@@ -1889,7 +1858,7 @@
     /** 主鱼（调试面板、锚点环、状态行用它；鲤鱼模式下还有第二条） */
     activeFish: function () {
       var key = this.activeKeys && this.activeKeys[0];
-      if (!key) key = 'koi';
+      if (!key) key = this.targetMode === 'koi' ? 'koi' : 'aoyu';
       return instances[key] || null;
     },
 
@@ -2085,456 +2054,65 @@
       if (!hint) return;
       if (active) hint.classList.add('hidden');
       else {
-        hint.textContent = '把鲤鱼识别码放进画面';
+        hint.textContent = '把整张鳌鱼二维码放进画面';
         hint.classList.remove('hidden');
       }
     },
 
-    /* ---------- 只有两条鲤鱼 ---------- */
-    /** 两条鲤鱼同时入场（不再有鳌鱼、不再按时间切换） */
-    enterKoi: function () {
-      var keys = ['koi', 'koi2'];
+    /* ---------- 按系统时间换鱼 ---------- */
+    effectiveNow: function () {
+      return new Date(Date.now() + this.offsetMs);
+    },
+
+    /** 当前时间算不算"鳌鱼时段"（切换点精确到分钟，默认 20:45） */
+    isAoyuTime: function (now) {
+      var minutes = now.getHours() * 60 + now.getMinutes();
+      var boundary = CONFIG.switchHour * 60 + CONFIG.switchMinute;
+      return minutes >= boundary;
+    },
+
+    updateTimeMode: function () {
+      if (this.forceMode) {
+        this.applyMode(this.forceMode);
+        return;
+      }
+      var now = this.effectiveNow();
+      // 这里必须是 this（函数里没有 self：写成 self.isAoyuTime 会抛 ReferenceError，
+      // 而且是在 init 里调用的，会把后面的初始化一起带崩）
+      this.applyMode(this.isAoyuTime(now) ? 'aoyu' : 'koi');
+      this.scheduleSwitch(now);
+    },
+
+    scheduleSwitch: function (now) {
+      if (this.switchTimer) clearTimeout(this.switchTimer);
+      var next = new Date(now.getTime());
+      next.setHours(CONFIG.switchHour, CONFIG.switchMinute, 0, 0);
+      if (next.getTime() <= now.getTime()) next.setDate(next.getDate() + 1);
+      var delay = Math.max(1000, next.getTime() - now.getTime() + 100);
+      var self = this;
+      this.switchTimer = setTimeout(function () {
+        self.switchTimer = null;
+        self.updateTimeMode();
+      }, delay);
+    },
+
+    /**
+     * 切换模式：显示这个模式在场的鱼（鲤鱼模式是两条），隐藏其它。
+     * 这只决定"哪几条鱼在场"，和卡片在不在画面里无关（那个交给 AR.js 的 marker 可见性）。
+     */
+    applyMode: function (next) {
+      if (this.targetMode === next) return;
+      this.targetMode = next;
+      var keys = CONFIG.modeFish[next] || [next];
       this.activeKeys = keys.slice();
-      for (var i = 0; i < keys.length; i++) {
-        var fish = instances[keys[i]];
-        if (fish) fish.enter();
-      }
-      console.log('AOYU_MODE koi+koi2');
-    },
-
-    /** 打开独立的鱼缸三维调试器。工具页和主页面都能用同一个入口。 */
-    openTankEditor: function () {
-      var path = window.location.pathname;
-      var editor = (/\/tools\/[^/]*$/.test(path) ? 'tank-editor.html' : 'tools/tank-editor.html') + '?v=23';
-      window.open(editor, '_blank', 'noopener');
-    },
-
-    /** 编辑器写入 localStorage 后，AR 页面实时同步（同一浏览器的另一个标签页也生效）。 */
-    bindTankConfigLive: function () {
-      var self = this;
-      var reload = function () {
-        refreshTankConfig();
-        if (self.refreshDebug) self.refreshDebug();
-        self.updateTankBox();
-        console.log('AOYU_TANK_CONFIG', JSON.stringify(tankConfig));
-      };
-      window.addEventListener('storage', function (event) {
-        if (!event.key || event.key === 'aoyu-tank-v1' ||
-            (window.AOYU_TANK && event.key === window.AOYU_TANK.KEY)) reload();
+      Object.keys(instances).forEach(function (key) {
+        var fish = instances[key];
+        if (!fish) return;
+        if (keys.indexOf(key) >= 0) fish.enter();
+        else fish.hide();
       });
-      window.addEventListener('storage', function (event) {
-        if (event.key && event.key !== CONFIG.storageKey) return;
-        var saved = self.loadSavedTuning();
-        if (!saved || !saved.tuning) return;
-        Object.keys(instances).forEach(function (key) {
-          var fish = instances[key];
-          if (!fish) return;
-          Object.keys(saved.tuning).forEach(function (k) {
-            if (typeof saved.tuning[k] === 'number' && isFinite(saved.tuning[k])) fish.tuning[k] = saved.tuning[k];
-          });
-        });
-        if (self.refreshDebug) self.refreshDebug();
-        console.log('AOYU_TUNING_STORAGE_SYNC');
-      });
-      window.addEventListener('aoyu-tank-change', reload);
-    },
-
-    /** 鱼缸框（调试用）：把鱼游动的立体范围画出来，方便对空间 */
-    ensureTankBox: function () {
-      if (this.tankBoxEl) return this.tankBoxEl;
-      var marker = document.getElementById('ar-marker');
-      if (!marker) return null;
-      var el = document.getElementById('debug-tank');
-      if (!el) {
-        // 和官方 AR.js cubemap demo 一样：鱼缸就是一个直接挂在 marker 下的 a-box。
-        el = document.createElement('a-box');
-        el.id = 'debug-tank';
-        el.setAttribute('visible', false);
-        var cubeBase = /\/tools\//.test(window.location.pathname) ? '../assets/cube-faces/' : 'assets/cube-faces/';
-        el.setAttribute('tank-cube', 'base: ' + cubeBase + '; opacity: 0.25');
-        marker.appendChild(el);
-      }
-      el.object3D.userData.aoyuDebug = true;
-      this.tankBoxEl = el;
-      return el;
-    },
-
-    updateTankBox: function () {
-      var el = this.tankBoxEl || this.ensureTankBox();
-      if (!el) return;
-      var visible = !!this.tankVisible;
-      if (el.getAttribute('visible') !== visible) el.setAttribute('visible', visible);
-      if (!visible) return;
-
-      // 墙面空间：X=宽，Y=高，Z=从鲤鱼码后墙向观众展开。
-      // 整体绕 X 轴转 -90°，得到和 8d4a0b3 相同的 marker-local 世界矩阵：
-      //   宽=w，纵深=d，卡面高度=h，后墙仍在 z=0。
-      var w = Number(tankConfig.width);
-      var h = Number(tankConfig.height);
-      var d = Number(tankConfig.depth);
-      if (!(w > 0.01) || !(h > 0.01) || !(d > 0.01)) return;
-      var signature = [w, h, d].map(function (v) { return v.toFixed(5); }).join('|');
-      if (this._tankBoxSignature === signature) return;
-      this._tankBoxSignature = signature;
-      if (window.AOYU_VIRTUAL_SCENE) {
-        el.setAttribute('rotation', '0 0 0');
-        el.setAttribute('position', '0 ' + (h / 2).toFixed(5) + ' 0');
-      } else {
-        el.setAttribute('rotation', '-90 0 0');
-        el.setAttribute('position', '0 ' + (d / 2).toFixed(5) + ' 0');
-      }
-      el.setAttribute('scale', w.toFixed(5) + ' ' + h.toFixed(5) + ' ' + d.toFixed(5));
-    },
-
-    toggleTank: function () {
-      this.tankVisible = !this.tankVisible;
-      var btn = document.getElementById('db-tank');
-      if (btn) {
-        btn.classList.toggle('on', this.tankVisible);
-        btn.textContent = this.tankVisible ? '鱼缸 cube：开' : '鱼缸 cube：关';
-      }
-      this.updateTankBox();
-      console.log('AOYU_TANK_BOX', this.tankVisible ? 'on' : 'off');
-    },
-
-    /* ---------- 麦克风瞬态/鼓点监听 ---------- */
-    micStatusText: function () {
-      if (this.micStarting) return '麦克风：请求权限…';
-      if (!this.micEnabled) return this.micError ? '麦克风：' + this.micError : '麦克风：关';
-      return '麦克风：开　峰值 ' + Number(this.micLevel || 0).toFixed(3) +
-        '　底噪 ' + Number(this.micBaseline || 0).toFixed(3) +
-        '　锐度 ' + Number(this.micCrest || 0).toFixed(1) +
-        '　阈值 ' + Number(this.micThreshold).toFixed(2) +
-        '　冷却 ' + Number(this.micCooldown).toFixed(1) + 's' +
-        '　触发 ' + this.micTriggerCount;
-    },
-
-    syncMicControls: function () {
-      var btn = document.getElementById('db-mic');
-      if (btn) {
-        btn.classList.toggle('on', !!this.micEnabled);
-        btn.disabled = !!this.micStarting;
-        btn.textContent = this.micStarting ? '麦克风：请求中…' : (this.micEnabled ? '麦克风：开' : '麦克风：关');
-      }
-      var threshold = document.getElementById('db-mic-threshold');
-      var cooldown = document.getElementById('db-mic-cooldown');
-      if (threshold && document.activeElement !== threshold) threshold.value = String(this.micThreshold);
-      if (cooldown && document.activeElement !== cooldown) cooldown.value = String(this.micCooldown);
-      var status = document.getElementById('debug-mic');
-      if (status) status.textContent = this.micStatusText();
-    },
-
-    /** iOS 上播放和录音是同一个 AudioSession；开麦克风时必须允许同时录制。 */
-    setAudioSessionType: function (type) {
-      if (!navigator.audioSession) return;
-      try { navigator.audioSession.type = type; } catch (error) { /* 老浏览器没有这个 API */ }
-    },
-
-    /** 麦克风错误不能只显示英文枚举，现场至少能直接看懂是哪一类问题。 */
-    microphoneErrorMessage: function (error) {
-      var name = error && error.name;
-      var map = {
-        NotAllowedError: '没有麦克风权限',
-        PermissionDeniedError: '没有麦克风权限',
-        NotFoundError: '没有找到麦克风',
-        DevicesNotFoundError: '没有找到麦克风',
-        NotReadableError: '麦克风正被其他应用占用',
-        TrackStartError: '麦克风正被其他应用占用',
-        InvalidStateError: '麦克风连接无效，请重试',
-        SecurityError: '麦克风需要 HTTPS',
-        OverconstrainedError: '当前麦克风不兼容'
-      };
-      if (map[name]) return map[name];
-      return name || (error && error.message) || '无法打开麦克风';
-    },
-
-    toggleMic: function () {
-      if (this.micStarting) return;
-      if (this.micEnabled) {
-        this.stopMic();
-        return;
-      }
-      this.startMic();
-    },
-
-    /** 主音频上下文只建一次；麦克风和点鱼音符共用，手机 Safari 才不会 InvalidStateError。 */
-    ensureMicAudioContext: function () {
-      var AudioContext = window.AudioContext || window.webkitAudioContext;
-      if (!AudioContext) throw new Error('浏览器不支持音频分析');
-      var context = this.audioCtx;
-      if (!context || context.state === 'closed') {
-        context = new AudioContext();
-        this.audioCtx = context;
-      }
-      this.micContext = context;
-      if ((context.state === 'suspended' || context.state === 'interrupted') && context.resume) {
-        var resumed = context.resume();
-        if (resumed && resumed.catch) resumed.catch(function () {});
-      }
-      return context;
-    },
-
-    /** 把已有音轨接入分析器。启动时摄像头和麦克风可以合并成一次 getUserMedia。 */
-    attachMicStream: function (stream, options) {
-      var self = this;
-      options = options || {};
-      var tracks = stream.getAudioTracks ? stream.getAudioTracks() : [];
-      var liveTrack = tracks.filter(function (track) { return track.readyState === 'live'; })[0];
-      if (!liveTrack) {
-        var noTrack = new Error('麦克风流里没有可用的音轨');
-        noTrack.name = 'InvalidStateError';
-        throw noTrack;
-      }
-      var context = this.ensureMicAudioContext();
-      var source = null;
-      var analyser = null;
-      try {
-        source = context.createMediaStreamSource(stream);
-        analyser = context.createAnalyser();
-        analyser.fftSize = 2048;   // 约 43ms 窗口，连续采样时能包住大鼓瞬态
-        analyser.smoothingTimeConstant = 0.2;
-        source.connect(analyser);
-      } catch (error) {
-        if (source && source.disconnect) source.disconnect();
-        throw error;
-      }
-
-      this.micStream = stream;
-      this.micAnalyser = analyser;
-      this.micSource = source;
-      this.micEnabled = true;
-      this.micStarting = false;
-      this.micError = '';
-      this.micLevel = 0;
-      this.micRms = 0;
-      this.micCrest = 0;
-      this.micBaseline = 0.01;
-      this.micLastTrigger = 0;
-      this.micTriggerCount = 0;
-      this.micUiAt = 0;
-      this.micIgnoreUntil = performance.now() + 700;
-
-      var onEnded = function () {
-        if (self.micStream !== stream) return;
-        self.micError = '麦克风连接已断开';
-        self.stopMic();
-        self.syncMicControls();
-        console.warn('AOYU_MIC_TRACK_ENDED');
-      };
-      liveTrack.addEventListener('ended', onEnded);
-      this.micStreamHandlers = { stream: stream, track: liveTrack, onEnded: onEnded };
-
-      this.setAudioSessionType('play-and-record');
-      if (context.state === 'suspended' || context.state === 'interrupted') {
-        var resumedAfterSource = context.resume();
-        if (resumedAfterSource && resumedAfterSource.catch) resumedAfterSource.catch(function () {});
-      }
-      if (this.micTimer) clearInterval(this.micTimer);
-      this.micTimer = setInterval(function () { self.micTick(); }, 40);
-      this.syncMicControls();
-      console.log('AOYU_MIC_ON', context.state, options.source || '');
-      return true;
-    },
-
-    failMic: function (error) {
-      this.micError = this.microphoneErrorMessage(error);
-      if (this.micStream) {
-        this.micStream.getTracks().forEach(function (track) { track.stop(); });
-        this.micStream = null;
-      }
-      this.stopMic();
-      this.syncMicControls();
-      console.warn('AOYU_MIC_ERROR', this.micError);
-    },
-
-    startMic: function (options) {
-      var self = this;
-      options = options || {};
-      if (this.micStarting) return Promise.resolve(false);
-      if (this.micEnabled) return Promise.resolve(true);
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        this.micError = '浏览器不支持麦克风';
-        this.syncMicControls();
-        return Promise.resolve(false);
-      }
-      try {
-        this.ensureMicAudioContext();
-      } catch (error) {
-        this.micError = error.message || '浏览器不支持音频分析';
-        this.syncMicControls();
-        return Promise.resolve(false);
-      }
-      this.micError = '';
-      this.micStarting = true;
-      this.setAudioSessionType('play-and-record');
-      this.syncMicControls();
-
-      var attach = function (stream) {
-        try {
-          self.attachMicStream(stream, { source: options.source || 'audio-request' });
-          return true;
-        } catch (error) {
-          stream.getTracks().forEach(function (track) { track.stop(); });
-          throw error;
-        }
-      };
-      var primary = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
-      return navigator.mediaDevices.getUserMedia({ audio: primary }).then(attach).catch(function (error) {
-        // 某些手机不接受关闭 AEC/NS/AGC 的约束，自动退到最普通的音轨请求。
-        if (error && (error.name === 'InvalidStateError' || error.name === 'OverconstrainedError' ||
-            error.name === 'NotSupportedError' || error.name === 'TypeError')) {
-          console.warn('AOYU_MIC_RETRY_BASIC', error.name);
-          return navigator.mediaDevices.getUserMedia({ audio: true }).then(attach);
-        }
-        throw error;
-      }).catch(function (error) {
-        self.failMic(error);
-        return false;
-      });
-    },
-
-    stopMic: function () {
-      if (this.micTimer) {
-        clearInterval(this.micTimer);
-        this.micTimer = null;
-      }
-      if (this.micSource && this.micSource.disconnect) this.micSource.disconnect();
-      this.micSource = null;
-      if (this.micStreamHandlers) {
-        var handler = this.micStreamHandlers;
-        if (handler.track && handler.track.removeEventListener && handler.onEnded) {
-          handler.track.removeEventListener('ended', handler.onEnded);
-        }
-        this.micStreamHandlers = null;
-      }
-      if (this.micStream) {
-        this.micStream.getTracks().forEach(function (track) { track.stop(); });
-        this.micStream = null;
-      }
-      this.micAnalyser = null;
-      // micContext 与音符共用一个主 AudioContext，只断开源节点，绝不能 close，
-      // 否则关一次麦克风后，点击鱼的声音也会一起失效。
-      this.micContext = null;
-      this.micSamples = null;
-      this.micEnabled = false;
-      this.micStarting = false;
-      this.micLevel = 0;
-      this.micRms = 0;
-      this.micCrest = 0;
-      this.micBaseline = 0.01;
-      this.micUiAt = 0;
-      this.micIgnoreUntil = 0;
-      this.setAudioSessionType('playback');
-      this.syncMicControls();
-      console.log('AOYU_MIC_OFF');
-    },
-
-    micTick: function () {
-      if (!this.micEnabled || !this.micAnalyser) return;
-      var analyser = this.micAnalyser;
-      var n = analyser.fftSize;
-      var mean = 0;
-      var sum = 0;
-      var peak = 0;
-      try {
-        if (analyser.getFloatTimeDomainData) {
-          if (!this.micSamples || this.micSamples.length !== n) this.micSamples = new Float32Array(n);
-          analyser.getFloatTimeDomainData(this.micSamples);
-          for (var i = 0; i < n; i++) mean += this.micSamples[i];
-          mean /= n;
-          for (var j = 0; j < n; j++) {
-            var v = this.micSamples[j] - mean;
-            sum += v * v;
-            if (Math.abs(v) > peak) peak = Math.abs(v);
-          }
-        } else {
-          if (!this.micSamples || this.micSamples.length !== n) this.micSamples = new Uint8Array(n);
-          analyser.getByteTimeDomainData(this.micSamples);
-          for (var k = 0; k < n; k++) mean += this.micSamples[k] / 128 - 1;
-          mean /= n;
-          for (var m = 0; m < n; m++) {
-            var b = this.micSamples[m] / 128 - 1 - mean;
-            sum += b * b;
-            if (Math.abs(b) > peak) peak = Math.abs(b);
-          }
-        }
-      } catch (error) {
-        this.micError = this.microphoneErrorMessage(error);
-        console.warn('AOYU_MIC_TICK_ERROR', error && error.name);
-        this.stopMic();
-        return;
-      }
-      var rms = Math.sqrt(sum / n);
-      var baselineBefore = Math.max(this.micBaseline || 0, 0.006);
-      var crest = rms > 1e-5 ? peak / rms : 0;
-      var now = performance.now();
-      this.micLevel = peak;
-      this.micRms = rms;
-      this.micCrest = crest;
-
-      // 三个条件同时满足才当作大鼓：绝对峰值够大、波形足够尖、比现场底噪明显突起。
-      var strong = peak >= this.micThreshold;
-      var sharp = crest >= 1.65;
-      var sudden = peak >= baselineBefore * 1.5;
-      if (now >= this.micIgnoreUntil && strong && sharp && sudden &&
-          now - this.micLastTrigger >= this.micCooldown * 1000) {
-        this.micLastTrigger = now;
-        this.micTriggerCount++;
-        this.triggerMicStartle();
-      }
-
-      // 上升慢、下降快：正常音乐/底噪会缓慢抬高基线，大鼓瞬态不会立刻把基线带高。
-      var follow = peak > this.micBaseline ? 0.012 : 0.1;
-      this.micBaseline += (peak - this.micBaseline) * follow;
-
-      // 状态文字每秒最多刷新 5 次，避免分析线程每 40ms 都碰 DOM。
-      if (now - this.micUiAt >= 200) {
-        this.micUiAt = now;
-        this.syncMicControls();
-      }
-    },
-
-    triggerMicStartle: function () {
-      var marker = this.marker;
-      if (!marker || !marker.object3D || !marker.object3D.visible) return;
-      var list = this.activeFishList();
-      if (!list.length) return;
-      list.forEach(function (fish) { fish.startle(null); });
-      console.log('AOYU_MIC_PEAK', 'peak=' + this.micLevel.toFixed(3),
-        'rms=' + this.micRms.toFixed(3), 'crest=' + this.micCrest.toFixed(2),
-        'base=' + this.micBaseline.toFixed(3), 'count=' + this.micTriggerCount);
-    },
-
-    /* ---------- Pattern 识别阈值 ---------- */
-    applyPatternConfidence: function () {
-      var marker = this.marker || document.getElementById('ar-marker');
-      var anchorEl = marker && marker.components && marker.components['arjs-anchor'];
-      var anchor = anchorEl && anchorEl._arAnchor;
-      if (anchor && anchor.parameters) {
-        anchor.parameters.minConfidence = Number(this.patternConfidence);
-      }
-    },
-
-    syncPatternControls: function () {
-      var input = document.getElementById('db-pattern-confidence');
-      if (input && document.activeElement !== input) {
-        input.value = String(this.patternConfidence);
-      }
-      var status = document.getElementById('debug-pattern');
-      if (status) {
-        status.textContent = 'AR 识别阈值：' + String(this.patternConfidence) +
-          '（不设人为上下限；卡面比例仍是 0.50）';
-      }
-      this.applyPatternConfidence();
-    },
-
-    setPatternConfidence: function (value) {
-      var n = Number(value);
-      if (!isFinite(n)) return;
-      this.patternConfidence = n;
-      this.syncPatternControls();
-      this.saveTuning();
-      console.log('AOYU_PATTERN_CONFIDENCE', this.patternConfidence);
+      console.log('AOYU_TIME_MODE', next, keys.join('+'));
+      this.syncModeButtons();
     },
 
     /* ---------- 调试面板 ---------- */
@@ -2542,67 +2120,24 @@
       var self = this;
       var panel = document.getElementById('debug-panel');
       var toggle = document.getElementById('debug-toggle');
+      var clock = document.getElementById('debug-time');
+      var modeText = document.getElementById('debug-mode');
       var statusText = document.getElementById('debug-status');
 
-      // 麦克风控制面板由脚本注入，主页面和所有调试工具页共用同一套参数。
-      var micRow = document.getElementById('db-mic-row');
-      if (!micRow) {
-        micRow = document.createElement('div');
-        micRow.id = 'db-mic-row';
-        micRow.className = 'db-row';
-        micRow.style.flexWrap = 'wrap';
-        micRow.innerHTML =
-          '<button id="db-mic">麦克风：关</button>' +
-          '<label style="flex:1 1 100px;display:flex;align-items:center;gap:4px;color:#8b98a9;font-size:11px">峰值 ' +
-            '<input id="db-mic-threshold" type="number" step="any" value="0.50" ' +
-              'style="width:52px;padding:4px;border-radius:5px;border:1px solid rgba(244,247,248,.22);background:#1d2632;color:#f4f7f8;font:inherit">' +
-          '</label>' +
-          '<label style="flex:1 1 100px;display:flex;align-items:center;gap:4px;color:#8b98a9;font-size:11px">冷却 ' +
-            '<input id="db-mic-cooldown" type="number" step="any" value="0.45" ' +
-              'style="width:48px;padding:4px;border-radius:5px;border:1px solid rgba(244,247,248,.22);background:#1d2632;color:#f4f7f8;font:inherit">s' +
-          '</label>';
-        var hint = panel.querySelector('.db-hint');
-        if (hint) panel.insertBefore(micRow, hint);
-        else panel.appendChild(micRow);
-      }
-      if (!document.getElementById('debug-mic')) {
-        var micStatus = document.createElement('div');
-        micStatus.id = 'debug-mic';
-        micStatus.className = 'db-status';
-        var hint2 = panel.querySelector('.db-hint');
-        if (hint2) panel.insertBefore(micStatus, hint2);
-        else panel.appendChild(micStatus);
-      }
-
-      var patternRow = document.getElementById('db-pattern-row');
-      if (!patternRow) {
-        patternRow = document.createElement('div');
-        patternRow.id = 'db-pattern-row';
-        patternRow.className = 'db-row';
-        patternRow.style.flexWrap = 'wrap';
-        patternRow.innerHTML =
-          '<label style="flex:1 1 150px;display:flex;align-items:center;gap:5px;color:#8b98a9;font-size:11px">识别阈值 ' +
-            '<input id="db-pattern-confidence" type="number" step="any" value="0.05" ' +
-              'style="width:56px;padding:4px;border-radius:5px;border:1px solid rgba(244,247,248,.22);background:#1d2632;color:#f4f7f8;font:inherit">' +
-          '</label>' +
-          '<button id="db-pattern-standard" style="flex:0 1 100px">标准 0.05</button>';
-        var hint3 = panel.querySelector('.db-hint');
-        if (hint3) panel.insertBefore(patternRow, hint3);
-        else panel.appendChild(patternRow);
-      }
-      if (!document.getElementById('debug-pattern')) {
-        var patternStatus = document.createElement('div');
-        patternStatus.id = 'debug-pattern';
-        patternStatus.className = 'db-status';
-        var hint4 = panel.querySelector('.db-hint');
-        if (hint4) panel.insertBefore(patternStatus, hint4);
-        else panel.appendChild(patternStatus);
-      }
+      var format = function (date) {
+        var pad = function (v) { return v < 10 ? '0' + v : '' + v; };
+        return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) + ' ' +
+          pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds());
+      };
 
       this.refreshDebug = function () {
-        self.syncPatternControls();
-        self.syncMicControls();
-        self.updateTankBox();
+        var now = self.effectiveNow();
+        clock.textContent = format(now);
+        var natural = self.isAoyuTime(now) ? '鳌鱼' : '鲤鱼';
+        var text = self.forceMode
+          ? (self.forceMode === 'aoyu' ? '鳌鱼' : '鲤鱼') + '（强制）'
+          : natural;
+        modeText.textContent = '当前预设：' + text;
         var statusText2 = document.getElementById('debug-camera');
         if (statusText2) statusText2.textContent = self.cameraStatusText();
         var animLine = document.getElementById('debug-anim');
@@ -2612,29 +2147,19 @@
         if (!fish) return;
         var status = fish.status();
         self.syncAnchorRing(fish);
-        var tankEditorState = document.getElementById('db-tank-editor');
-        if (tankEditorState) tankEditorState.classList.toggle('on', !!status.tankCustom);
-        // 现在鱼的活动范围就是固定 cube，旧的“范围±”不再参与几何。
-        var rangeMin = document.getElementById('db-range-m');
-        var rangeMax = document.getElementById('db-range-p');
-        if (rangeMin) rangeMin.disabled = true;
-        if (rangeMax) rangeMax.disabled = true;
-        var rangeInfo = ' 范围：Cube 固定';
         statusText.textContent = 'FPS ' + (self.fps || '--') +
           '（渲染×' + (self.pixelRatio ? self.pixelRatio.toFixed(2) : '--') + '）　' +
-          '游动：鱼缸内航点漫游　水平范围 ' + status.radius + '×' + status.radiusZ + ' 卡宽' +
-          '　高度 ' + status.heightRange + '　' + status.state + '　' +
-          '鱼缸 ' + status.tankWidth + '×' + status.tankHeight + '×' + status.tankDepth +
-          ' 卡宽（横×高×深）' +
-          (status.tankCustom ? ' [三维调试器]' : ' [默认 cube]') + '　' +
-          '设置 ' + status.tankBaseWidth + '×' + status.tankBaseHeight + '×' + status.tankBaseDepth + '　' +
+          '游动：有界漫游　半径 ' + status.radius + ' 张卡宽（圆）' +
+          '　高 ' + status.height + '　' + status.state + '　' +
           '速度×' + status.tuning.speedScale.toFixed(2) +
-          ' 转向×' + status.tuning.turnScale.toFixed(2) + rangeInfo +
+          ' 转向×' + status.tuning.turnScale.toFixed(2) +
+          ' 范围×' + status.tuning.rangeScale.toFixed(2) +
+          '（目标占屏' + Math.round(Math.min(1, status.tuning.rangeScale / 5.9) * 100) + '%）' +
           ' 实半径' + status.radius +
+          (fish.adaptive ? ' 自适×' + status.fit.toFixed(2) : '') +
           ' 摆尾×' + status.tuning.animSpeedMax.toFixed(2) +
           ' 大小×' + (self.pcMode ? status.tuning.pcModelScale : status.tuning.modelScale).toFixed(2) +
           (self.pcMode ? '(PC)' : '') +
-          ' 运动同步×' + status.motionScale +
           ' 惊吓×' + status.tuning.startleSpeed.toFixed(1) +
           '　身长 ' + status.bodyLen.toFixed(2) + ' 转弯半径 ' + status.turnRadius.toFixed(2) + ' 卡宽' +
           '　当前速度 ' + status.t + ' 位置 ' + status.pos.x.toFixed(2) + ',' +
@@ -2652,60 +2177,30 @@
         toggle.click();
       });
 
-      var micBtn = document.getElementById('db-mic');
-      if (micBtn) micBtn.addEventListener('click', function () { self.toggleMic(); });
-      var micThreshold = document.getElementById('db-mic-threshold');
-      if (micThreshold) {
-        micThreshold.addEventListener('input', function () {
-          var value = Number(micThreshold.value);
-          if (isFinite(value)) {
-            self.micThreshold = value;
-            self.saveTuning();
-            self.syncMicControls();
-          }
-        });
-      }
-      var micCooldown = document.getElementById('db-mic-cooldown');
-      if (micCooldown) {
-        micCooldown.addEventListener('input', function () {
-          var value = Number(micCooldown.value);
-          if (isFinite(value)) {
-            self.micCooldown = value;
-            self.saveTuning();
-            self.syncMicControls();
-          }
-        });
-      }
-      this.syncMicControls();
-      var patternInput = document.getElementById('db-pattern-confidence');
-      if (patternInput) {
-        patternInput.addEventListener('input', function () {
-          var value = Number(patternInput.value);
-          if (isFinite(value)) self.setPatternConfidence(value);
-        });
-      }
-      var patternStandard = document.getElementById('db-pattern-standard');
-      if (patternStandard) {
-        patternStandard.addEventListener('click', function () { self.setPatternConfidence(0.05); });
-      }
-      this.syncPatternControls();
-      var tankBtn = document.getElementById('db-tank');
-      if (tankBtn) tankBtn.addEventListener('click', function () { self.toggleTank(); });
-      var tankEditorBtn = document.getElementById('db-tank-editor');
-      if (tankEditorBtn) tankEditorBtn.addEventListener('click', function () { self.openTankEditor(); });
+      var offset = function (minutes) { self.setOffset(self.offsetMs + minutes * 60000); };
+      document.getElementById('db-m60').addEventListener('click', function () { offset(-60); });
+      document.getElementById('db-m10').addEventListener('click', function () { offset(-10); });
+      document.getElementById('db-m1').addEventListener('click', function () { offset(-1); });
+      document.getElementById('db-real').addEventListener('click', function () { self.setOffset(0); });
+      document.getElementById('db-p1').addEventListener('click', function () { offset(1); });
+      document.getElementById('db-p10').addEventListener('click', function () { offset(10); });
+      document.getElementById('db-p60').addEventListener('click', function () { offset(60); });
+      document.getElementById('db-2044').addEventListener('click', function () { self.setClockAt(20, 44, 55); });
+      document.getElementById('db-2046').addEventListener('click', function () { self.setClockAt(20, 46, 0); });
+      document.getElementById('db-koi').addEventListener('click', function () { self.setForce('koi'); });
+      document.getElementById('db-aoyu').addEventListener('click', function () { self.setForce('aoyu'); });
+      document.getElementById('db-follow').addEventListener('click', function () { self.setForce(null); });
 
       var knob = function (key, delta) {
         var fish = self.activeFish();
         if (!fish) return;
         // PC 模式下「鱼大/小」调的是 PC 专用大小，现场那套不动
         if (key === 'modelScale' && self.pcMode) key = 'pcModelScale';
+        var limits = CONFIG.tuningLimits[key];
         // 防御 NaN：clamp 的实现对 NaN 会把 NaN 原样传下去，一旦存进去就永久坏掉
         var base = fish.tuning[key];
         if (typeof base !== 'number' || !isFinite(base)) base = 1;
-        var next = base + delta;
-        if (!isFinite(next)) next = base;
-        if (next < 0) next = 0;
-        next = Math.round(next * 100) / 100;
+        var next = Math.round(clamp(base + delta, limits[0], limits[1]) * 100) / 100;
         // 面板调的是**三条鱼共用**的值：tuning 原本每条鱼一份，只改当前这条的话，
         // 切到另一个时段（鳌鱼↔鲤鱼）会发现那边还是旧值，得刷新才对得上（大小、范围都踩过）。
         Object.keys(instances).forEach(function (k) {
@@ -2723,9 +2218,17 @@
       knobs.forEach(function (item) {
         document.getElementById(item[2]).addEventListener('click', function () { knob(item[0], item[1]); });
       });
+      // 底部一键切换：红鲤鱼 ↔ 水墨鳌鱼（调试模式才显示；顺手锁住模式，
+      // 免得刚好到切换时间又被系统时间规则切回去）
+      var modeSwitchEl = document.getElementById('mode-switch');
+      if (modeSwitchEl) modeSwitchEl.addEventListener('click', function () {
+        self.setForce(self.targetMode === 'koi' ? 'aoyu' : 'koi');
+      });
+
       var pcBtnEl = document.getElementById('db-pc');
       if (pcBtnEl) pcBtnEl.addEventListener('click', function () { self.togglePcMode(); });
       document.getElementById('db-material').addEventListener('click', function () { self.toggleLightweight(); });
+      document.getElementById('db-adaptive').addEventListener('click', function () { self.toggleAdaptive(); });
       document.getElementById('db-hitbox').addEventListener('click', function () { self.toggleHitBox(); });
       document.getElementById('db-anchor').addEventListener('click', function () { self.toggleAnchorRing(); });
       document.getElementById('db-reset').addEventListener('click', function () {
@@ -2735,6 +2238,7 @@
         self.refreshDebug();
       });
 
+      this.syncModeButtons();
       this.refreshDebug();
     },
 
@@ -2755,12 +2259,9 @@
         localStorage.setItem(CONFIG.storageKey, JSON.stringify({
           tuning: fish.tuning,
           lightweight: !!this.lightweight,
+          adaptive: !!this.adaptive,
           pcMode: !!this.pcMode,
-          hitBoxVisible: !!this.hitBoxVisible,
-          micDetectorVersion: 2,
-          micThreshold: this.micThreshold,
-          micCooldown: this.micCooldown,
-          patternConfidence: this.patternConfidence
+          hitBoxVisible: !!this.hitBoxVisible
         }));
       } catch (error) {
         /* 隐私模式之类写不了就算了 */
@@ -2769,22 +2270,7 @@
 
     applySavedTuning: function () {
       var saved = this.loadSavedTuning();
-      if (!saved) return;
-      // v2 以前保存的是 RMS 阈值，和现在的“峰值/瞬态”不是一回事，不能混用。
-      if (saved.micDetectorVersion === 2) {
-        if (typeof saved.micThreshold === 'number' && isFinite(saved.micThreshold)) {
-          this.micThreshold = saved.micThreshold;
-        }
-        if (typeof saved.micCooldown === 'number' && isFinite(saved.micCooldown)) {
-          this.micCooldown = saved.micCooldown;
-        }
-      }
-      if (typeof saved.patternConfidence === 'number' && isFinite(saved.patternConfidence)) {
-        this.patternConfidence = saved.patternConfidence;
-      }
-      this.syncMicControls();
-      this.syncPatternControls();
-      if (!saved.tuning) return;
+      if (!saved || !saved.tuning) return;
       Object.keys(instances).forEach(function (key) {
         var fish = instances[key];
         if (!fish) return;
@@ -2796,6 +2282,9 @@
         this.pcMode = true;
         var pcBtn = document.getElementById('db-pc');
         if (pcBtn) { pcBtn.classList.add('on'); pcBtn.textContent = 'PC 模式：开'; }
+      }
+      if (saved.adaptive) {
+        this.toggleAdaptive();
       }
       if (saved.hitBoxVisible) {
         this.toggleHitBox();
@@ -2815,7 +2304,7 @@
      * 用途：一眼看出"鱼的活动空间到底有没有锚在码上"——环应该稳稳套在码上，
      * 鱼一直在环内游；如果环本身就跑偏了，那是跟踪/标定的问题，不是鱼的逻辑。
      */
-    /** 锚点环跟着当前鱼缸水平范围走，调试面板刷新时同步一次 */
+    /** 锚点环跟着当前范围（含自适应缩放）走，调试面板刷新时同步一次 */
     syncAnchorRing: function (fish) {
       var ring = document.getElementById('anchor-ring');
       if (!ring || !fish) return;
@@ -2836,7 +2325,7 @@
       if (!marker) return;
       var fish = this.activeFish();
       var r = fish ? fish.radii() : { x: 2.5, z: 2.5 };
-      var h = fish ? (fish.yMin() + fish.yMax()) / 2 : 0.28;
+      var h = fish && fish.data.centerY != null ? fish.data.centerY : 0.5;
       var el = document.createElement('a-entity');
       el.id = 'anchor-ring';
       el.setAttribute('geometry', 'primitive: torus; radius: 1; radiusTubular: 0.012; segmentsTubular: 96; segmentsRadial: 4');
@@ -2871,6 +2360,26 @@
       console.log('AOYU_HITBOX_DEBUG', this.hitBoxVisible ? 'on' : 'off');
     },
 
+    /**
+     * 自适应开关：打开后，卡片在画面里占得太满时，鱼的大小／活动范围／悬浮高度
+     * 一起等比缩小，保证整幅构图留在画面内；卡片在画面里本来就不大时倍率是 1，
+     * 和自己调好的参数完全一样。关掉就是纯粹按卡宽算（默认）。
+     */
+    toggleAdaptive: function () {
+      this.adaptive = !this.adaptive;
+      Object.keys(instances).forEach(function (key) {
+        if (instances[key]) instances[key].adaptive = this.adaptive;
+      }, this);
+      var btn = document.getElementById('db-adaptive');
+      if (btn) {
+        btn.classList.toggle('on', this.adaptive);
+        btn.textContent = this.adaptive ? '自适应：开' : '自适应：关';
+      }
+      this.saveTuning();
+      this.refreshDebug();
+      console.log('AOYU_ADAPTIVE', this.adaptive ? 'on' : 'off');
+    },
+
     /** PC 模式开关：桌面端用 pcModelScale 这条大小，现场那套 modelScale 保持不动 */
     togglePcMode: function () {
       this.pcMode = !this.pcMode;
@@ -2897,6 +2406,47 @@
       }
     },
 
+    setOffset: function (offsetMs) {
+      this.offsetMs = offsetMs;
+      this.forceMode = null;
+      this.updateTimeMode();
+      if (this.refreshDebug) this.refreshDebug();
+      console.log('AOYU_DEBUG_TIME_OFFSET', offsetMs);
+    },
+
+    setClockAt: function (hours, minutes, seconds) {
+      var real = new Date();
+      var target = new Date(real.getTime());
+      target.setHours(hours, minutes, seconds || 0, 0);
+      this.setOffset(target.getTime() - real.getTime());
+    },
+
+    setForce: function (mode) {
+      this.forceMode = mode;
+      if (this.switchTimer) {
+        clearTimeout(this.switchTimer);
+        this.switchTimer = null;
+      }
+      if (mode) {
+        this.applyMode(mode);
+      } else {
+        this.updateTimeMode();
+      }
+      if (this.refreshDebug) this.refreshDebug();
+      console.log('AOYU_TIME_MODE_FORCE', mode || 'clear');
+    },
+
+    syncModeButtons: function () {
+      var sw = document.getElementById('mode-switch');
+      if (sw) sw.textContent = this.targetMode === 'koi' ? '切到鳌鱼' : '切到鲤鱼';
+      var koi = document.getElementById('db-koi');
+      var aoyu = document.getElementById('db-aoyu');
+      var follow = document.getElementById('db-follow');
+      if (!koi) return;
+      koi.classList.toggle('on', this.forceMode === 'koi');
+      aoyu.classList.toggle('on', this.forceMode === 'aoyu');
+      follow.classList.toggle('on', !this.forceMode);
+    }
   };
 
   window.AOYU = app;
